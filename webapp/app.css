@@ -1,0 +1,237 @@
+/* 烽傳 IgniRelay 管理台 — component styles.
+ * Spec: IgniRelay/docs/DESIGN_LANGUAGE.md. Colors ONLY via tokens.css vars. */
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  background: var(--ig-bg-0);
+  color: var(--ig-text-0);
+  font-family: var(--ig-font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.mono { font-family: var(--ig-font-mono); }
+
+/* ── app bar ─────────────────────────────────────────────────────────── */
+.appbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 48px;
+  padding: 0 16px;
+  background: var(--ig-bg-1);
+  border-bottom: 1px solid var(--ig-border-1);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.appbar .brand {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+.appbar .brand .beacon { color: var(--ig-brand); }
+.appbar .sub { color: var(--ig-text-2); font-size: 12px; }
+.appbar .spacer { flex: 1; }
+.appbar .clock { color: var(--ig-text-1); font-size: 12px; }
+
+/* ── status dot ──────────────────────────────────────────────────────── */
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.dot.ok   { background: var(--ig-ok); }
+.dot.sos  { background: var(--ig-sos); }
+.dot.warn { background: var(--ig-warn); }
+.dot.info { background: var(--ig-info); }
+.dot.idle { background: var(--ig-text-3); }
+
+/* ── layout ──────────────────────────────────────────────────────────── */
+.page { max-width: 1440px; margin: 0 auto; padding: 16px; }
+
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.kpi {
+  background: var(--ig-bg-1);
+  border: 1px solid var(--ig-border-1);
+  border-radius: var(--ig-radius-card);
+  padding: 12px 14px;
+}
+.kpi .label {
+  color: var(--ig-text-2);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+}
+.kpi .value {
+  font-family: var(--ig-font-mono);
+  font-size: 22px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+.kpi .value.sos { color: var(--ig-sos); }
+.kpi .value.ok  { color: var(--ig-ok); }
+
+/* ── tabs ────────────────────────────────────────────────────────────── */
+.tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--ig-border-1);
+  margin-bottom: 16px;
+}
+.tab {
+  appearance: none;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--ig-text-2);
+  font: inherit;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+.tab:hover { color: var(--ig-text-0); background: var(--ig-bg-2); }
+.tab.active {
+  color: var(--ig-text-0);
+  border-bottom-color: var(--ig-brand);
+  font-weight: 600;
+}
+.panel { display: none; }
+.panel.active { display: block; }
+
+/* ── cards ───────────────────────────────────────────────────────────── */
+.card {
+  background: var(--ig-bg-1);
+  border: 1px solid var(--ig-border-1);
+  border-radius: var(--ig-radius-card);
+  padding: 14px;
+  margin-bottom: 12px;
+}
+.card h2 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 10px;
+}
+.section-label {
+  color: var(--ig-text-2);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  margin: 16px 0 8px;
+}
+.empty { color: var(--ig-text-3); padding: 16px 0; text-align: center; }
+
+/* ── SOS cards ───────────────────────────────────────────────────────── */
+.sos-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  background: var(--ig-sos-soft);
+  border: 1px solid var(--ig-border-1);
+  border-left: 3px solid var(--ig-sos);
+  border-radius: var(--ig-radius-card);
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+.sos-card.yellow {
+  background: var(--ig-warn-soft);
+  border-left-color: var(--ig-warn);
+}
+.sos-card.resolved {
+  background: var(--ig-bg-1);
+  border-left-color: var(--ig-text-3);
+  opacity: 0.75;
+}
+.sos-card .who { min-width: 140px; }
+.sos-card .who .state { font-weight: 600; font-size: 14px; }
+.sos-card.red .who .state { color: var(--ig-sos); }
+.sos-card.yellow .who .state { color: var(--ig-warn); }
+.sos-card .meta { flex: 1; color: var(--ig-text-1); }
+.sos-card .meta div { margin: 2px 0; }
+.sos-card .meta .k { color: var(--ig-text-2); margin-right: 6px; }
+.sos-card .elapsed {
+  font-family: var(--ig-font-mono);
+  font-size: 16px;
+  font-weight: 600;
+  min-width: 88px;
+  text-align: right;
+}
+
+@keyframes ig-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.55; } }
+.pulse { animation: ig-pulse 2s ease-in-out infinite; }
+
+/* ── chips ───────────────────────────────────────────────────────────── */
+.chip {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 10px;
+  font-size: 12px;
+  border: 1px solid var(--ig-border-2);
+  color: var(--ig-text-1);
+  background: var(--ig-bg-2);
+}
+.chip.p0 { color: var(--ig-sos);  background: var(--ig-sos-soft);  border-color: var(--ig-sos); }
+.chip.p1 { color: var(--ig-warn); background: var(--ig-warn-soft); border-color: var(--ig-warn); }
+.chip.p3 { color: var(--ig-info); background: var(--ig-info-soft); border-color: var(--ig-info); }
+.chip.ok { color: var(--ig-ok);   background: var(--ig-ok-soft);   border-color: var(--ig-ok); }
+.chip.brand { color: var(--ig-brand); background: var(--ig-brand-soft); border-color: var(--ig-brand-border); }
+
+/* ── table ───────────────────────────────────────────────────────────── */
+.table { width: 100%; border-collapse: collapse; }
+.table th {
+  text-align: left;
+  color: var(--ig-text-2);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  font-weight: 500;
+  background: var(--ig-bg-2);
+  padding: 6px 10px;
+  position: sticky;
+  top: 48px;
+}
+.table td {
+  height: var(--ig-row-h);
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--ig-border-0);
+  color: var(--ig-text-1);
+}
+.table tr:hover td { background: var(--ig-bg-2); }
+
+/* ── buttons ─────────────────────────────────────────────────────────── */
+.btn {
+  appearance: none;
+  font: inherit;
+  color: var(--ig-text-0);
+  background: var(--ig-bg-3);
+  border: 1px solid var(--ig-border-2);
+  border-radius: var(--ig-radius-sm);
+  padding: 5px 12px;
+  cursor: pointer;
+  transition: background 150ms ease;
+}
+.btn:hover { background: var(--ig-bg-2); }
+.btn.primary {
+  background: var(--ig-brand);
+  border-color: var(--ig-brand);
+  color: var(--ig-bg-0);
+  font-weight: 600;
+}
+.btn.primary:hover { background: var(--ig-brand-hover); }
+.btn.danger { color: var(--ig-sos); border-color: var(--ig-sos); background: none; }
+
+.footer {
+  color: var(--ig-text-3);
+  font-size: 12px;
+  padding: 24px 0 12px;
+  text-align: center;
+}

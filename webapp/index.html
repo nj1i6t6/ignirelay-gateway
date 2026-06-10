@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>烽傳 IgniRelay — 場域管理台</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<!-- ════════════════════════════════════════════════════════════════════
+     範本頁（DL 任務交付）。規範：IgniRelay/docs/DESIGN_LANGUAGE.md。
+     C3 施工規則：
+       1. 殼（appbar / kpis / tabs / panel 結構）直接沿用，不得重做。
+       2. 「SOS 看板」是完成例：真資料接上後，移除所有 data-sample 節點。
+          gate：grep -n "data-sample" webapp/index.html 於 C3 結案時輸出為 0。
+       3. 其餘 panel 依完成例的密度與類名鋪設；顏色只准用 var(--ig-*)。
+     ════════════════════════════════════════════════════════════════════ -->
+
+<header class="appbar">
+  <span class="brand"><span class="beacon">烽傳</span> IgniRelay</span>
+  <span class="sub">場域管理台</span>
+  <span class="chip brand" id="field-name">場域：—</span>
+  <span class="spacer"></span>
+  <span id="conn"><span class="dot idle"></span><span class="sub">未連線</span></span>
+  <span class="clock mono" id="clock">--:--:--</span>
+</header>
+
+<main class="page">
+
+  <div class="kpis">
+    <div class="kpi"><div class="label">活躍 SOS</div><div class="value sos" id="kpi-sos" data-sample>2</div></div>
+    <div class="kpi"><div class="label">24h 事件</div><div class="value" id="kpi-events" data-sample>147</div></div>
+    <div class="kpi"><div class="label">在場人員</div><div class="value ok" id="kpi-presence" data-sample>23</div></div>
+    <div class="kpi"><div class="label">節點在線</div><div class="value" id="kpi-nodes" data-sample>5 / 6</div></div>
+  </div>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-panel="sos">SOS 看板</button>
+    <button class="tab" data-panel="events">事件</button>
+    <button class="tab" data-panel="presence">人員足跡</button>
+    <button class="tab" data-panel="nodes">節點</button>
+    <button class="tab" data-panel="export">匯出</button>
+  </nav>
+
+  <!-- ── SOS 看板（完成例） ─────────────────────────────────────────── -->
+  <section class="panel active" id="panel-sos">
+
+    <div class="section-label">進行中</div>
+
+    <div class="sos-card red" data-sample>
+      <span class="dot sos pulse" style="margin-top:6px"></span>
+      <div class="who">
+        <div class="state">受困 RED</div>
+        <div class="mono" title="anon_user_id 前 8 hex">a3f29c01</div>
+      </div>
+      <div class="meta">
+        <div><span class="k">最後可信位置</span>
+          <span class="mono">24.1583721, 120.6849316</span>
+          <span class="k">±35m · GPS · 4 分鐘前</span></div>
+        <div><span class="k">最後節點</span>Node-03（東側步道）
+          <span class="k">· 轉送</span><span class="mono">3 hop</span></div>
+        <div><span class="k">事件</span><span class="mono" title="envelope_id">7c54e1d0…</span></div>
+      </div>
+      <div class="elapsed" title="自首報經過時間">00:14:32</div>
+      <button class="btn primary" data-act="ack">確認處理</button>
+    </div>
+
+    <div class="sos-card yellow" data-sample>
+      <span class="dot warn" style="margin-top:6px"></span>
+      <div class="who">
+        <div class="state">受傷 YELLOW</div>
+        <div class="mono">5d80b7e4</div>
+      </div>
+      <div class="meta">
+        <div><span class="k">最後可信位置</span>
+          <span class="k">anchor</span>Node-05（溪谷檢查點）
+          <span class="k">· 推估自節點 180m · 可信度 中 · 11 分鐘前</span></div>
+        <div><span class="k">最後節點</span>Node-05 <span class="k">· 轉送</span><span class="mono">1 hop</span></div>
+        <div><span class="k">事件</span><span class="mono">b91a02ff…</span></div>
+      </div>
+      <div class="elapsed">00:41:07</div>
+      <button class="btn" data-act="ack">確認處理</button>
+    </div>
+
+    <div class="section-label">已解除（最近 24h）</div>
+
+    <div class="sos-card resolved" data-sample>
+      <span class="dot ok" style="margin-top:6px"></span>
+      <div class="who">
+        <div class="state">已解除</div>
+        <div class="mono">c0114a9b</div>
+      </div>
+      <div class="meta">
+        <div><span class="k">歷程</span>受困 RED 14:02 → 回報安全 14:25（LWW 收斂）</div>
+        <div><span class="k">處理註記</span>巡守隊於 CP-02 尋獲，輕傷送醫。</div>
+      </div>
+      <div class="elapsed">已結案</div>
+    </div>
+
+    <div class="empty" hidden id="sos-empty">目前沒有進行中的 SOS。</div>
+  </section>
+
+  <!-- ── 其餘 panel：C3 依完成例鋪設 ───────────────────────────────── -->
+  <section class="panel" id="panel-events">
+    <div class="card">
+      <h2>事件總表</h2>
+      <table class="table">
+        <thead><tr>
+          <th>時間</th><th>類型</th><th>優先級</th><th>來源</th><th>最後節點</th><th>事件 ID</th>
+        </tr></thead>
+        <tbody id="events-body">
+          <tr data-sample><td class="mono">14:32:05</td><td>PRESENCE</td><td><span class="chip p3">P3</span></td><td class="mono">a3f29c01</td><td>Node-03</td><td class="mono">9e21bc40…</td></tr>
+          <tr data-sample><td class="mono">14:31:48</td><td>SOS / STATUS</td><td><span class="chip p0">P0</span></td><td class="mono">a3f29c01</td><td>Node-03</td><td class="mono">7c54e1d0…</td></tr>
+          <tr data-sample><td class="mono">14:30:12</td><td>HEARTBEAT</td><td><span class="chip">P4</span></td><td class="mono">node-05</td><td>Node-05</td><td class="mono">11dd0a92…</td></tr>
+        </tbody>
+      </table>
+      <div class="empty" hidden>尚無事件。</div>
+      <!-- C3-WIRE: /api/events?since_ms= 增量輪詢 + 篩選 + 分頁 -->
+    </div>
+  </section>
+
+  <section class="panel" id="panel-presence">
+    <div class="card">
+      <h2>人員最後足跡</h2>
+      <div class="empty">C3 接線：GET /api/presence。列欄位＝anon8（mono）/ 最後節點 /
+        最後時間（相對）/ 電量；>10 分鐘標 warn、>30 分鐘標 sos（chip）。</div>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-nodes">
+    <div class="card">
+      <h2>節點健康</h2>
+      <div class="empty">C3 接線：GET /api/nodes。列欄位＝node_id / 心跳時間 / 電量 /
+        佇列深度；stale（>3× 心跳間隔）整列加 dot sos。</div>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-export">
+    <div class="card">
+      <h2>匯出</h2>
+      <p class="sub">下載目前篩選範圍的事件紀錄（CSV / JSON）。</p>
+      <button class="btn" data-act="export-csv">下載 CSV</button>
+      <button class="btn" data-act="export-json">下載 JSON</button>
+      <!-- C3-WIRE: GET /api/export.csv / /api/export.json -->
+    </div>
+  </section>
+
+  <div class="footer">
+    烽傳 IgniRelay Gateway · 僅限區域網路使用 · 不連外網
+    <span class="mono" id="ver">v0</span>
+  </div>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

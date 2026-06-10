@@ -1,0 +1,52 @@
+/* 烽傳 IgniRelay — design tokens (single source of color truth for webapp).
+ * Normative spec: IgniRelay/docs/DESIGN_LANGUAGE.md §2.
+ * Values mirror the App's IgniPalette dark (igni_colors.dart:120-154).
+ * Do NOT add color literals anywhere else in webapp/ — extend here via the
+ * G6 contract-change process only. */
+
+:root {
+  /* brand — 烽 beacon amber */
+  --ig-brand: #E8803B;
+  --ig-brand-hover: #F08E4A;
+  --ig-brand-soft: rgba(232, 128, 59, 0.14);
+  --ig-brand-border: rgba(232, 128, 59, 0.35);
+
+  /* background layers */
+  --ig-bg-0: #0E1013;
+  --ig-bg-1: #151820;
+  --ig-bg-2: #1C2029;
+  --ig-bg-3: #242936;
+
+  /* text hierarchy */
+  --ig-text-0: #EEF0F3;
+  --ig-text-1: #C6CAD1;
+  --ig-text-2: #8A8F98;
+  --ig-text-3: #5A5F68;
+
+  /* borders & shadow */
+  --ig-border-0: rgba(255, 255, 255, 0.06);
+  --ig-border-1: rgba(255, 255, 255, 0.10);
+  --ig-border-2: rgba(255, 255, 255, 0.16);
+  --ig-shadow-1: rgba(0, 0, 0, 0.30);
+
+  /* semantic states */
+  --ig-sos: #E5484D;
+  --ig-sos-soft: rgba(229, 72, 77, 0.14);
+  --ig-warn: #F5A524;
+  --ig-warn-soft: rgba(245, 165, 36, 0.12);
+  --ig-ok: #30A46C;
+  --ig-ok-soft: rgba(48, 164, 108, 0.12);
+  --ig-info: #5B8DEF;
+  --ig-info-soft: rgba(91, 141, 239, 0.12);
+
+  /* typography */
+  --ig-font-sans: system-ui, "Segoe UI", "Noto Sans TC",
+      "Microsoft JhengHei", "PingFang TC", sans-serif;
+  --ig-font-mono: ui-monospace, "Cascadia Mono", Consolas,
+      "Courier New", monospace;
+
+  /* shape & density */
+  --ig-radius-card: 8px;
+  --ig-radius-sm: 6px;
+  --ig-row-h: 32px;
+}

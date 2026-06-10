@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+data/
+exports/*.csv
+exports/*.json
+.pytest_cache/

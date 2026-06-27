@@ -1,3 +1,19 @@
+"""Gateway SQLite store — real LORA-WIRE frame ingest (B4).
+
+The gateway receives **real LORA-WIRE v1 frames** (hex, one JSON record per
+line), runs the full §8 receive pipeline (CRC → MAC → ttl → hlc-window) using a
+hosted field's `lora_mac_key`, and only upserts a canonical `events` row for a
+frame that passed every check. A frame that fails verification is recorded in
+`packet_logs` with the real `security_check_status` and is **never** allowed to
+touch `events` (MASTER §6 B4 红线).
+
+Canonical de-duplication is by `event_id` (the table PK): a valid frame whose
+event_id was already stored is a legitimate multi-hop duplicate → it updates
+`last_seen_at` and appends an `event_routes` row, but creates no second canonical
+event. (The §8 in-frame replay ring is the *node*'s job and is exercised by the
+vectors test; the gateway must accept honest duplicates, not reject them.)
+"""
+
 from __future__ import annotations
 
 import csv
@@ -6,64 +22,47 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
+from . import wire
+from .wire import LoraField
 
 DEFAULT_DB = Path("data/gateway.sqlite")
 
+# events columns added by B4 (decoded from the §5 compact payload).
+_EVENTS_NEW_COLUMNS = {
+    "anon8": "TEXT",
+    "safety_state": "INTEGER",
+    "lat_1e7": "INTEGER",
+    "lng_1e7": "INTEGER",
+    "acc_m": "INTEGER",
+}
 
-@dataclass
-class FakePacket:
-    event_id: str
-    event_type: str
-    priority: str
-    source_node_id: str
-    last_hop_node_id: str
-    packet_seq: int
-    src: str
-    dst: str
-    ttl: int
-    payload_json: dict[str, Any]
-    observed_at_ms: int | None = None
-    expires_at_ms: int | None = None
-    replay_epoch: str | None = None
-    security_placeholder: str = "TODO_SECURITY_CONTRACT_PLACEHOLDER"
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "FakePacket":
-        return cls(
-            event_id=str(raw["event_id"]),
-            event_type=str(raw["event_type"]),
-            priority=str(raw["priority"]),
-            source_node_id=str(raw["source_node_id"]),
-            last_hop_node_id=str(raw["last_hop_node_id"]),
-            packet_seq=int(raw.get("packet_seq", 0)),
-            src=str(raw.get("src", "")),
-            dst=str(raw.get("dst", "Gateway")),
-            ttl=int(raw.get("ttl", 0)),
-            payload_json=dict(raw.get("payload_json", {})),
-            observed_at_ms=_optional_int(raw.get("observed_at_ms")),
-            expires_at_ms=_optional_int(raw.get("expires_at_ms")),
-            replay_epoch=_optional_str(raw.get("replay_epoch")),
-            security_placeholder=str(
-                raw.get("security_placeholder", "TODO_SECURITY_CONTRACT_PLACEHOLDER")
-            ),
-        )
+_EVENT_COLUMNS = [
+    "event_id", "event_type", "priority", "first_seen_at", "last_seen_at",
+    "source_node_id", "last_hop_node_id", "expires_at_ms", "replay_epoch",
+    "payload_json", "anon8", "safety_state", "lat_1e7", "lng_1e7", "acc_m",
+]
 
 
-def _optional_int(value: Any) -> int | None:
-    return None if value is None else int(value)
-
-
-def _optional_str(value: Any) -> str | None:
-    return None if value is None else str(value)
-
-
+# ── connection / schema ──────────────────────────────────────────────────────
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {r[1] for r in rows}
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone() is not None
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -79,7 +78,12 @@ def init_db(conn: sqlite3.Connection) -> None:
             last_hop_node_id TEXT NOT NULL,
             expires_at_ms INTEGER,
             replay_epoch TEXT,
-            payload_json TEXT NOT NULL
+            payload_json TEXT NOT NULL,
+            anon8 TEXT,
+            safety_state INTEGER,
+            lat_1e7 INTEGER,
+            lng_1e7 INTEGER,
+            acc_m INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS event_routes (
@@ -105,167 +109,251 @@ def init_db(conn: sqlite3.Connection) -> None:
             last_hop_node_id TEXT NOT NULL,
             priority TEXT NOT NULL,
             ttl INTEGER NOT NULL,
-            expires_at_ms INTEGER,
-            replay_epoch TEXT,
             security_check_status TEXT NOT NULL,
             security_check_reason TEXT NOT NULL,
-            raw_json TEXT NOT NULL,
+            raw_frame_hex TEXT NOT NULL,
             action TEXT NOT NULL,
             reason TEXT NOT NULL
         );
         """
     )
+    migrate(conn)
     conn.commit()
+
+
+def migrate(conn: sqlite3.Connection) -> list[str]:
+    """Bring an existing DB up to the B4 schema. Idempotent.
+
+    - `events`: additive `ALTER TABLE ADD COLUMN` for the new compact columns
+      (guarded by a column-existence check so re-running is a no-op; existing
+      rows keep their data and get NULL in the new columns).
+    - `packet_logs`: a pre-B4 DB has the placeholder `raw_json` column instead of
+      `raw_frame_hex`. The log table is append-only debug data (the old rows were
+      `TODO` placeholders), so it is rebuilt to the real-frame shape.
+    """
+    applied: list[str] = []
+
+    if _table_exists(conn, "events"):
+        have = _table_columns(conn, "events")
+        for name, sqltype in _EVENTS_NEW_COLUMNS.items():
+            if name not in have:
+                conn.execute(f"ALTER TABLE events ADD COLUMN {name} {sqltype}")
+                applied.append(f"events.{name}")
+
+    if _table_exists(conn, "packet_logs"):
+        have = _table_columns(conn, "packet_logs")
+        if "raw_frame_hex" not in have:
+            conn.execute("DROP TABLE packet_logs")
+            conn.execute(
+                """
+                CREATE TABLE packet_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL,
+                    packet_seq INTEGER NOT NULL,
+                    received_at TEXT NOT NULL,
+                    src TEXT NOT NULL,
+                    dst TEXT NOT NULL,
+                    last_hop_node_id TEXT NOT NULL,
+                    priority TEXT NOT NULL,
+                    ttl INTEGER NOT NULL,
+                    security_check_status TEXT NOT NULL,
+                    security_check_reason TEXT NOT NULL,
+                    raw_frame_hex TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL
+                )
+                """
+            )
+            applied.append("packet_logs.rebuilt")
+
+    conn.commit()
+    return applied
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def classify_packet(conn: sqlite3.Connection, packet: FakePacket) -> tuple[str, str]:
-    if packet.ttl <= 0:
-        return "drop_expired", "ttl_expired_placeholder"
-
-    existing = conn.execute(
-        "SELECT event_id FROM events WHERE event_id = ?",
-        (packet.event_id,),
-    ).fetchone()
-    if existing:
-        if packet.replay_epoch:
-            return "dedupe", "replayed_valid_packet_placeholder"
-        return "dedupe", "event_id_seen"
-    return "store", "canonical_event"
+# ── ingest ───────────────────────────────────────────────────────────────────
+@dataclass
+class IngestResult:
+    action: str                      # store | dedupe | ack | drop
+    security_check_status: str       # ok | mac_fail | crc_fail | expired | replayed | malformed | no_field
+    security_check_reason: str       # §8.1 drop_reason, or "accepted"
+    event_id: str
+    event_type: Optional[int] = None
 
 
-def ingest_packet(conn: sqlite3.Connection, packet: FakePacket) -> str:
+def _hdr_view(frame: bytes) -> tuple[int, int]:
+    """Best-effort (packet_seq, ttl) for logging a frame even when it failed
+    verification (so packet_logs stays useful). Zeros if the frame is too short."""
+    if len(frame) >= wire.HDR_BYTES:
+        return wire._rd_u16le(frame, 8), frame[10]
+    return 0, 0
+
+
+def _verify(frame: bytes, fields: dict[bytes, LoraField],
+            local_est_ms: Optional[int]) -> tuple[Optional[str], Any]:
+    """Run §8 against the frame's hosted field key. Returns (reason, parsed).
+
+    If the frame's field_tag is not hosted, key-independent structural/CRC checks
+    still classify it; reaching the MAC step (which we cannot authenticate)
+    yields `unknown-field-tag` → status `no_field`.
+    """
+    tag = frame[2:6] if len(frame) >= 6 else b""
+    lf = fields.get(tag)
+    if lf is not None:
+        # Gateway dedupe is canonical (events PK), so no in-frame replay ring
+        # here — honest multi-hop duplicates must reach the dedupe path.
+        res = wire.verify_lora_frame(
+            frame, lora_mac_key=lf.lora_mac_key, local_est_ms=local_est_ms,
+            seen_event_ids=None,
+        )
+        return res.reason, res.parsed
+    res = wire.verify_lora_frame(
+        frame, lora_mac_key=b"\x00" * 32, local_est_ms=local_est_ms,
+        seen_event_ids=None,
+    )
+    if res.reason in (None, "mac-mismatch"):
+        return "unknown-field-tag", None
+    return res.reason, None
+
+
+def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
+                 record: dict[str, Any]) -> IngestResult:
     seen_at = now_iso()
-    raw_json = json.dumps(packet.__dict__, sort_keys=True)
-    payload_json = json.dumps(packet.payload_json, sort_keys=True)
-    action, reason = classify_packet(conn, packet)
+    last_hop = str(record.get("last_hop_node_id", "unknown"))
+    local_est = record.get("local_est_ms")
+    frame_hex = str(record.get("frame_hex", ""))
 
-    if action == "store":
+    try:
+        frame = bytes.fromhex(frame_hex)
+    except ValueError:
+        return _log_only(conn, seen_at, last_hop, "", 0, "-", 0,
+                         "malformed", "invalid-hex", frame_hex)
+
+    packet_seq, ttl = _hdr_view(frame)
+    reason, parsed = _verify(frame, fields, local_est)
+    status = wire.security_status(reason)
+
+    # Verification failed → packet_logs only; NEVER touches `events`.
+    if reason is not None or parsed is None:
+        return _log_only(conn, seen_at, last_hop, "", packet_seq, "-", ttl,
+                         status, reason or "rejected", frame_hex)
+
+    # A verified ACK is real but is not a canonical event.
+    if parsed.ptype == wire.PTYPE_ACK:
+        return _log_only(conn, seen_at, last_hop, "", parsed.packet_seq, "-",
+                         parsed.ttl, status, "accepted", frame_hex,
+                         action="ack")
+
+    # Verified EVENT → canonical upsert (store) or dedupe.
+    event_id = parsed.event_id.hex()
+    type_label = wire.event_type_label(parsed.event_type)
+    prio_label = wire.priority_label(parsed.priority)
+    compact = wire.decode_compact(parsed.event_type, parsed.payload)
+    payload_json = json.dumps(compact.decoded, sort_keys=True)
+
+    exists = conn.execute(
+        "SELECT 1 FROM events WHERE event_id = ?", (event_id,)
+    ).fetchone()
+
+    if exists:
+        action, route_reason = "dedupe", "event-id-seen"
+        conn.execute(
+            "UPDATE events SET last_seen_at = ?, last_hop_node_id = ? "
+            "WHERE event_id = ?",
+            (seen_at, last_hop, event_id),
+        )
+    else:
+        action, route_reason = "store", "canonical-event"
         conn.execute(
             """
             INSERT INTO events (
-                event_id, event_type, priority, first_seen_at,
-                last_seen_at, source_node_id, last_hop_node_id,
-                expires_at_ms, replay_epoch, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                event_id, event_type, priority, first_seen_at, last_seen_at,
+                source_node_id, last_hop_node_id, expires_at_ms, replay_epoch,
+                payload_json, anon8, safety_state, lat_1e7, lng_1e7, acc_m
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                packet.event_id,
-                packet.event_type,
-                packet.priority,
-                seen_at,
-                seen_at,
-                packet.source_node_id,
-                packet.last_hop_node_id,
-                packet.expires_at_ms,
-                packet.replay_epoch,
-                payload_json,
-            ),
-        )
-    elif action == "dedupe":
-        conn.execute(
-            """
-            UPDATE events
-            SET last_seen_at = ?, last_hop_node_id = ?
-            WHERE event_id = ?
-            """,
-            (seen_at, packet.last_hop_node_id, packet.event_id),
-        )
-
-    if action in {"store", "dedupe"}:
-        conn.execute(
-            """
-            INSERT INTO event_routes (
-                event_id, seen_at, src, dst, hop_node_id, packet_seq,
-                action, reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                packet.event_id,
-                seen_at,
-                packet.src,
-                packet.dst,
-                packet.last_hop_node_id,
-                packet.packet_seq,
-                action,
-                reason,
+                event_id, type_label, prio_label, seen_at, seen_at,
+                f"node-{parsed.src_node}", last_hop, None, None,
+                payload_json, compact.anon8, compact.safety_state,
+                compact.lat_1e7, compact.lng_1e7, compact.acc_m,
             ),
         )
 
     conn.execute(
         """
-        INSERT INTO packet_logs (
-            event_id, packet_seq, received_at, src, dst,
-            last_hop_node_id, priority, ttl, expires_at_ms, replay_epoch,
-            security_check_status, security_check_reason, raw_json, action, reason
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO event_routes (
+            event_id, seen_at, src, dst, hop_node_id, packet_seq, action, reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (
-            packet.event_id,
-            packet.packet_seq,
-            seen_at,
-            packet.src,
-            packet.dst,
-            packet.last_hop_node_id,
-            packet.priority,
-            packet.ttl,
-            packet.expires_at_ms,
-            packet.replay_epoch,
-            "placeholder",
-            packet.security_placeholder,
-            raw_json,
-            action,
-            reason,
-        ),
+        (event_id, seen_at, last_hop, "Gateway", last_hop, parsed.packet_seq,
+         action, route_reason),
     )
+    _write_packet_log(conn, event_id, parsed.packet_seq, seen_at, last_hop,
+                      prio_label, parsed.ttl, status, "accepted", frame_hex,
+                      action, route_reason)
     conn.commit()
-    return action
+    return IngestResult(action, status, "accepted", event_id, parsed.event_type)
 
 
-def ingest_jsonl(conn: sqlite3.Connection, path: Path) -> list[str]:
-    actions = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+def _log_only(conn: sqlite3.Connection, seen_at: str, last_hop: str,
+              event_id: str, packet_seq: int, priority: str, ttl: int,
+              status: str, reason: str, frame_hex: str,
+              action: str = "drop") -> IngestResult:
+    _write_packet_log(conn, event_id, packet_seq, seen_at, last_hop, priority,
+                      ttl, status, reason, frame_hex, action, reason)
+    conn.commit()
+    return IngestResult(action, status, reason, event_id)
+
+
+def _write_packet_log(conn: sqlite3.Connection, event_id: str, packet_seq: int,
+                      received_at: str, last_hop: str, priority: str, ttl: int,
+                      status: str, reason: str, frame_hex: str, action: str,
+                      route_reason: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO packet_logs (
+            event_id, packet_seq, received_at, src, dst, last_hop_node_id,
+            priority, ttl, security_check_status, security_check_reason,
+            raw_frame_hex, action, reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (event_id, packet_seq, received_at, last_hop, "Gateway", last_hop,
+         priority, ttl, status, reason, frame_hex, action, route_reason),
+    )
+
+
+def ingest_frames_jsonl(conn: sqlite3.Connection,
+                        fields: dict[bytes, LoraField],
+                        path: Path) -> list[IngestResult]:
+    results: list[IngestResult] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        actions.append(ingest_packet(conn, FakePacket.from_dict(json.loads(line))))
-    return actions
+        results.append(ingest_frame(conn, fields, json.loads(line)))
+    return results
 
 
+# ── read / export ────────────────────────────────────────────────────────────
 def list_events(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
-        """
-        SELECT event_id, event_type, priority, first_seen_at,
-               last_seen_at, source_node_id, last_hop_node_id,
-               expires_at_ms, replay_epoch, payload_json
-        FROM events
-        ORDER BY first_seen_at, event_id
-        """
+        f"SELECT {', '.join(_EVENT_COLUMNS)} FROM events "
+        f"ORDER BY first_seen_at, event_id"
     ).fetchall()
     return [dict(row) for row in rows]
 
 
-def export_events(conn: sqlite3.Connection, json_path: Path, csv_path: Path) -> None:
+def export_events(conn: sqlite3.Connection, json_path: Path,
+                  csv_path: Path) -> None:
     json_path.parent.mkdir(parents=True, exist_ok=True)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     events = list_events(conn)
-    json_path.write_text(json.dumps(events, indent=2, sort_keys=True), encoding="utf-8")
-
-    fieldnames = [
-        "event_id",
-        "event_type",
-        "priority",
-        "first_seen_at",
-        "last_seen_at",
-        "source_node_id",
-        "last_hop_node_id",
-        "expires_at_ms",
-        "replay_epoch",
-        "payload_json",
-    ]
+    json_path.write_text(json.dumps(events, indent=2, sort_keys=True),
+                         encoding="utf-8")
     with csv_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=_EVENT_COLUMNS)
         writer.writeheader()
         writer.writerows(events)

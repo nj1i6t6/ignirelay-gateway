@@ -212,3 +212,73 @@ packet logs.
 ### next
 - 等 Owner/Codex 審查 `docs/API_V1.md`。通過後：附錄 B 正式 G6 凍結本檔 → 才放 **C2（API server 實作）**。
 - 施工 AI **不自行開 C2**（Owner 規則）。
+
+> **C1 後續**：Owner/Codex 已簽核 C1（2026-06-29），`docs/API_V1.md` rev `gateway-api-v1-1` 視為凍結；C2 未修改此檔。
+
+---
+
+## [2026-06-29] C2 — LAN HTTP API server 實作 DONE — 執行者：Claude（施工 AI，Owner 授權 C2）
+
+- repo/commit: ignirelay-gateway code `9a8a29b`（`[C2] implement LAN HTTP API server`）／本 STATUS commit。
+- 前置: C1 DONE + Owner/Codex 簽核（`docs/API_V1.md` rev `gateway-api-v1-1` 凍結，未改）。
+- 任務性質: **僅 C2（API server 實作）**——未開 C3（webapp 未改）、未開 C4、未宣稱 Stage C DONE / STAGE-C-EXIT。
+
+### 交付
+- `ignirelay_gateway/api.py`（新）：FastAPI app。auth dependency（`Authorization: Bearer`，常數時間 `hmac.compare_digest`，token 來源 gitignored `gateway_config.json`，不入 log，未配置 token＝fail-closed 全 401）；9 端點全實作；靜態 `webapp/` 服務於 `/`；§5 `{error,detail}` envelope（400/401/404/405/500）；unknown `/api/*`→404、wrong-method→405（含 `Allow`）；每請求開/關獨立 sqlite 連線（threadpool 安全）；`default_response_class` 強制 `application/json; charset=utf-8`；`docs_url/redoc_url/openapi_url=None`（§2 只服務 static+api）。
+- `ignirelay_gateway/apistore.py`（新）：純資料/聚合層（不 import FastAPI，可獨立單測）。`iso_to_ms`（ISO-8601→epoch ms，§3.1）；event 物件映射；**sos_active LWW**（per anon8 用 gateway 收幀時間 `first_seen_at`，injured(3)/trapped(4) active、後續 safe 解除）；presence/nodes 聚合；CSV/JSON export；**additive idempotent `sos_acks` migration**（ack 稽核、不上 wire、不動 B4 三表）。
+- `ignirelay_gateway/config.py`（改，additive）：新增 API 調校欄位 `node_heartbeat_interval_ms`(300000)/`node_stale_factor`(3)/`events_default_limit`(100)/`events_max_limit`(500)；`from_dict` 以預設值讀取（pre-C2 config 照常載入），`to_dict` 一併輸出（config-init 自動帶預設、不旋轉既有 token）。
+- `requirements.txt`（新）：`fastapi==0.111.1`／`uvicorn[standard]==0.30.6`／`httpx==0.27.2`（附錄 F 白名單；於 Python 3.14.1 以 cp314 wheel 安裝、落在 0.111.x/0.30.x/0.27.x 範圍內）。
+- `tests/test_api.py`（新）：36 個 FastAPI TestClient 案例。
+- `README.md`/`SETUP.md`（改）：C2 安裝（`pip install -r requirements.txt`）＋啟動（`uvicorn ignirelay_gateway.api:app --host 0.0.0.0 --port 8088`）說明。
+
+### DoD（master plan §7 C2）
+- **D1 全端點實作**：health／events（since_ms/type/priority/limit/offset）／events/{id}（+routes[]+packets[]）／sos/active／sos/{id}/ack／presence／nodes／export.csv／export.json。
+- **D2 靜態 web 200**：`/`＋`/app.js`/`/app.css`/`/tokens.css`/`/index.html` 皆 200（`test_static_index_and_assets`）。
+- **D3 Auth**：health＋static 免 token；其餘 `/api/*` 必 Bearer；缺/錯/格式錯→401 `{"error":"unauthorized"}`（`AuthTests` 5 案）。
+- **D4 只讀 B4、零重算安全欄位**：API 僅讀 events/event_routes/packet_logs，passthrough `security_check_status`/`security_check_reason`（`test_real_detail_has_route_and_packet` 斷言 `ok`）；未改 B4 三表語意。
+- **D5 sos_acks additive**：idempotent migration，POST ack 寫稽核列（`test_ack_writes_row_201` 驗 DB 落列）。
+- **D6 時間 epoch ms**：DB ISO→API epoch ms（所有 `*_ms` 欄位斷言 int）。
+- **D7 sos/active LWW**：trapped+injured active、後續 SAFE 解除、ordering trapped→injured（`test_active_lww_trapped_and_injured_only`）。
+- **D8 邊界 400**：limit>500／limit<1／offset<0／since_ms 非整數／unknown type→400（`EventsTests`）。
+
+### 驗證（G17：原樣指令 + exit code + 輸出）
+- **V1 GATE-GW**：原樣 `python -m unittest discover -s tests` → **exit 0**：
+  ```
+  Ran 62 tests in 2.057s
+
+  OK
+  [B4] lora negative frames: 11
+
+  [B4] lora positive frames: 51 (event=45, ack=6)
+  [B4] lora total vectors: 62
+  ```
+  62 = 26（B4 既有，未動）+ **36（新 C2 API 測試，≥15 ✓）**。
+- **V2 uvicorn 啟動證據**：原樣命令 `uvicorn ignirelay_gateway.api:app --host 0.0.0.0 --port 8088`（以子程序執行、自動關閉）→ exit 0：
+  ```
+  INFO:     Started server process [5716]
+  INFO:     Application startup complete.
+  INFO:     Uvicorn running on http://0.0.0.0:8088 (Press CTRL+C to quit)
+  GET /api/health (no token)   -> 200 {"status":"ok","version":"v1","now_ms":...}
+  GET /api/events (no token)   -> 401 {"error":"unauthorized"}
+  GET /api/events (Bearer tok) -> 200 {"events":[...],"total":...}
+  ```
+- **V3 無 hardcoded token/secret（production code）**：原樣
+  `grep -rniE "token *= *['\"][A-Za-z0-9._-]{8,}|secret *= *['\"][A-Za-z0-9+/]{8,}|password|api[_-]?key *=" ignirelay_gateway/`
+  → **無輸出，exit 1（clean）**。測試 token `test-admin-token-do-not-ship` 明標 TEST-ONLY、僅在 `tests/`。
+- **V4 frozen 檔未改 / sibling 未碰**：`docs/API_V1.md` 不在本刀 diff；`git -C IgniRelay status --short`、lab、field-node 皆空（clean）。
+
+### 範圍紀律 / 紅線（全數遵守）
+- **未改 `docs/API_V1.md`**（C1 凍結，rev `gateway-api-v1-1`）。
+- **未改 `webapp/`**（C3 才接 UI；`apiGet()` 仍刻意 throw、data-sample 仍在＝C3 負責）。
+- **未改 App frozen contracts / B1 vectors / LORA-WIRE / provisioning / lab / field-node**——三 repo `git status` 皆 clean。
+- **未新增 Stage E 雲端端點**；LAN 路徑無 field 前綴、無 field/scope query 參數（forward-compat 保留 `/api/v1/fields/{field_id_hex}/...`）。
+- production code 無 hardcode token/secret；`gateway_config.json`/`data/` 維持 gitignored、未提交。
+- 未降測試門檻、未 skip、未移除既有 26 個 B4 測試（全數續綠）。
+
+### deviations
+- **無依賴版本偏差**：fastapi/uvicorn/httpx 以附錄 F 範圍內版本（0.111.1/0.30.6/0.27.2）在 Python 3.14.1 安裝成功（cp314 wheel）。與 B2/B3 的 `cryptography` 偏差不同——本刀無需版本偏差。
+- **upstream caveat（非偏差、不影響）**：fastapi/starlette 在 Python 3.14 觸發 `asyncio.iscoroutinefunction` DeprecationWarning（上游程式碼），測試全綠 exit 0、功能不受影響；未以 filterwarnings 遮蔽（保持誠實）。
+
+### caveat / next
+- C2 為純本機 LAN API（TestClient + 本機 uvicorn 驗證）；跨機瀏覽器實連屬 C5 USER-GATE。
+- 下一棒＝**Owner/Codex 審查 C2**；通過後才放 **C3（webapp 接線）**。施工 AI **不自行開 C3/C4**，未宣稱 Stage C Exit。

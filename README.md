@@ -39,6 +39,30 @@ One JSON object per line:
 `local_est_ms` is optional: supply it on a time-synced gateway so the §8 HLC
 replay window is enforced; omit it for a bootstrap (un-synced) gateway.
 
+## LAN HTTP API server (C2)
+
+The gateway serves a token-gated, LAN-only read API plus the static `webapp/`
+admin shell. The contract is frozen in [`docs/API_V1.md`](docs/API_V1.md)
+(rev `gateway-api-v1-1`).
+
+```powershell
+# 1. install the API deps (fastapi / uvicorn / httpx — whitelist 附錄 F)
+python -m pip install -r requirements.txt
+# 2. ensure a config with an admin_token exists (config-init writes one)
+python -m ignirelay_gateway.cli config-init
+# 3. start the server: webapp at / , API at /api/*
+uvicorn ignirelay_gateway.api:app --host 0.0.0.0 --port 8088
+```
+
+- `GET /api/health` needs no token; every other `/api/*` needs
+  `Authorization: Bearer <admin_token>` (token from `gateway_config.json`),
+  else `401 {"error":"unauthorized"}`.
+- The API only **reads** the B4 store (`events` / `event_routes` /
+  `packet_logs`) and passes through the `security_check_status` B4 wrote — it
+  never re-verifies frames. The one write is `POST /api/sos/{id}/ack`, which
+  records to an additive local `sos_acks` audit table (never on wire).
+- All timestamps are epoch ms; coordinates are `lat_1e7`/`lng_1e7` integers.
+
 ## Run tests
 
 ```powershell

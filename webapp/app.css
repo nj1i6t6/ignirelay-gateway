@@ -235,3 +235,93 @@ html, body {
   padding: 24px 0 12px;
   text-align: center;
 }
+
+/* ── form controls (C3) ──────────────────────────────────────────────── */
+.input, .select {
+  appearance: none;
+  font: inherit;
+  color: var(--ig-text-0);
+  background: var(--ig-bg-3);
+  border: 1px solid var(--ig-border-2);
+  border-radius: var(--ig-radius-sm);
+  padding: 6px 10px;
+}
+.input { width: 100%; margin-top: 8px; }
+.input:focus, .select:focus { outline: none; border-color: var(--ig-brand); }
+.btn[disabled] { opacity: 0.45; cursor: default; }
+
+/* ── events filter / pager (C3) ──────────────────────────────────────── */
+.filters {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 10px;
+}
+.filters .field { display: flex; align-items: center; gap: 6px; }
+.filters .field .k { color: var(--ig-text-2); font-size: 12px; }
+.filters .spacer { flex: 1; }
+.pager {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}
+.pager .spacer { flex: 1; }
+.table tr.row-link { cursor: pointer; }
+
+/* ── overlays / dialogs (C3: token login + event detail) ─────────────── */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--ig-shadow-1);
+}
+.overlay[hidden] { display: none; }
+.dialog {
+  background: var(--ig-bg-1);
+  border: 1px solid var(--ig-border-2);
+  border-radius: var(--ig-radius-card);
+  padding: 16px;
+  width: 360px;
+  max-width: 100%;
+}
+.dialog.wide { width: 880px; max-height: 82vh; overflow: auto; }
+.dialog h2 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
+.dialog .sub { color: var(--ig-text-2); font-size: 12px; }
+.dialog-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.dialog-head h2 { margin: 0; }
+.dialog-head .spacer { flex: 1; }
+.dialog-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
+.dialog-msg { color: var(--ig-sos); font-size: 12px; margin-top: 8px; }
+/* the detail dialog scrolls as a whole; its tables must not float a sticky th */
+.dialog .table th { position: static; top: auto; }
+
+/* ── event detail summary grid (C3) ──────────────────────────────────── */
+.detail-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin-bottom: 12px;
+}
+.detail-grid .k {
+  color: var(--ig-text-2);
+  font-size: 12px;
+  align-self: center;
+}
+.pre {
+  background: var(--ig-bg-0);
+  border: 1px solid var(--ig-border-0);
+  border-radius: var(--ig-radius-sm);
+  padding: 10px;
+  margin: 0;
+  color: var(--ig-text-1);
+  font-family: var(--ig-font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow: auto;
+}

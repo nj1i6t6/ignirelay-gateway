@@ -337,3 +337,13 @@ packet logs.
 
 ### caveat / next
 - 下一棒＝**Owner/Codex 複審本 follow-up**；通過後才放 **C3（webapp 接線）**。施工 AI **不自行開 C3/C4**，未宣稱 Stage C Exit。
+
+---
+
+## [2026-06-29] C3 — Web UI 接線 START — 執行者：Claude（施工 AI，Owner 授權 C3，C1+C2+C2-fix 已簽核）
+
+- 前置: C1（`docs/API_V1.md` rev `gateway-api-v1-1` 凍結）+ C2（`9a8a29b`）+ C2-fix（`bc72053`）皆 DONE + Owner/Codex 簽核。
+- **開工聲明（DESIGN_README 必要項）**：**已讀 `IgniRelay/docs/DESIGN_LANGUAGE.md` 全文（尤其 §3 Web 規則 / §5 禁用清單 / §6 enforcement gates）與 `ignirelay-gateway/webapp/DESIGN_README.md` 全文。** 確認：殼（appbar/kpis/tabs/panel）為凍結範本不得重做；`tokens.css` 為唯一色彩來源、`index.html`/`app.js` 禁 hex/rgb、`app.css` 僅 `var(--ig-*)`；SOS 看板為完成例，接線後 `data-sample` 全數移除；資料一律經 `app.js` 單一 `apiGet()`；§6 gates 視同 DoD。
+- 任務範圍: **僅 C3（在既有範本上接線）**——不開 C4/C5/C7、不宣稱 Stage C DONE / STAGE-C-EXIT。
+- 將改: `webapp/index.html`（移除 data-sample、依完成例鋪 events/presence/nodes panel、加 token 登入與事件詳情 overlay）、`webapp/app.js`（實作 `apiGet()` token/401/setConn、3 秒輪詢、各頁籤 render、ack/匯出）、`webapp/app.css`（新增 overlay/filter/pager/table 樣式，僅 `var(--ig-*)`）。**不改** `tokens.css`、`docs/API_V1.md`、`api.py`、`apistore.py`、App/lab/field-node。
+- 結束時補 C3 DONE 條目（含 commit hash、§6 gates 輸出、TestClient/headless 證據）。

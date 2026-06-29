@@ -282,3 +282,58 @@ packet logs.
 ### caveat / next
 - C2 為純本機 LAN API（TestClient + 本機 uvicorn 驗證）；跨機瀏覽器實連屬 C5 USER-GATE。
 - 下一棒＝**Owner/Codex 審查 C2**；通過後才放 **C3（webapp 接線）**。施工 AI **不自行開 C3/C4**，未宣稱 Stage C Exit。
+
+---
+
+## [2026-06-29] C2 follow-up — API auth edge + deterministic aggregations DONE — 執行者：Claude（施工 AI，Owner/Codex 授權的 C2 補件）
+
+- repo/commit: ignirelay-gateway code `bc72053`（`[C2-fix] tighten API auth edge cases and deterministic aggregations`）／本 STATUS commit。
+- 前置: C2 DONE（`9a8a29b`）。Codex 審查 C2 後要求**先完成本 follow-up 才放 C3**。
+- 任務性質: **僅 C2 補件**——未改 `docs/API_V1.md`（C1 凍結 `gateway-api-v1-1`）、未改 `webapp/`、未碰 App/lab/field-node、未動 B1 frozen contracts；未開 C3。
+- 改動檔（3）：`ignirelay_gateway/api.py`、`ignirelay_gateway/apistore.py`、`tests/test_api.py`。
+
+### 修正 1 — `/api/*` auth edge（api.py）
+- **問題**：未知 `/api/...` 路徑會落到 static catch-all、錯 method 會落到 partial route match，兩者在**無 token 檢查**下直接回 404/405。C1 §4 / C7 baseline 要求 `/api/health` 以外的 `/api/*` 無/錯/格式錯 token 一律 `401`。資料不外洩，但會卡住 C7「`/api/*` 無 token 全 401」自動測試。
+- **修法**：新增 routing 前的 `_api_auth_gate` HTTP middleware，gate 整個 `/api/*` 命名空間（含裸 `/api`，排除 `/api/health`）：
+  - 缺 / 錯 / malformed Bearer → `401 {"error":"unauthorized"}`，**不論 endpoint 是否存在、不論 method 是否正確**（token 檢查先於 routing）。
+  - token 正確且未知 `/api/...` → `404 {"error":"not_found"}`。
+  - token 正確且 method 錯（例 `POST /api/events`）→ `405 {"error":"method_not_allowed"}` 並保留 `Allow` header。
+  - middleware 直接回 `_error_response`（中介層拋出的例外不經 app exception handler，故不在此 raise）。
+  - `require_token` 重構為共用 `_token_valid`，仍掛在已知端點上（defence in depth）；已知端點既有行為**不退化**。
+- 靜態 `/`、`/app.js`、`/app.css`、`/tokens.css`、`/index.html` 維持免 token（非 `/api/*`，middleware 放行）。
+
+### 修正 2 — deterministic tie-break（apistore.py，對齊 API_V1.md §8.6/§8.7）
+- **問題**：`presence()` / `nodes()` 的「最新」原本只比 `last_seen_at`（嚴格 `>`），同時間時依 SQLite 掃描（插入）順序決定 winner＝**順序相依、非確定**。契約寫「by `last_seen_at`, tie-break `event_id`」。
+- **修法**：以 `(last_seen_ms, event_id)` tuple 為鍵比較，**較大 event_id 勝出**（對齊 API 其餘 hex 穩定排序）、與插入順序無關。`presence()` 的 `last_node`／`battery`（最新 PRESENCE）／location（最新含座標事件）三個子判定一致採用同一 tuple 鍵；`nodes()` 最新 HEARTBEAT 同理。`last_seen_ms` 仍＝該人全集 max（event_id 僅作平手鍵，不改 max 值）。
+- 契約未明訂平手方向＝確定性即合規；本刀選「較大 event_id 勝」並於 code 註解＋本 STATUS 載明（未改凍結契約）。
+
+### 驗證（G17：原樣指令 + exit code + 輸出）
+- **V1 GATE-GW**：原樣 `python -m unittest discover -s tests` → **exit 0**：
+  ```
+  Ran 73 tests in 3.609s
+
+  OK
+  [B4] lora negative frames: 11
+
+  [B4] lora positive frames: 51 (event=45, ack=6)
+  [B4] lora total vectors: 62
+  ```
+  73 = 62（既有，全數續綠）+ **11 新**（`ApiAuthEdgeTests`×8、`TieBreakTests`×3）。C2 API 測試由 36 → **47（≥15 ✓）**。
+- **V2 live uvicorn 邊界證據**（真 ASGI，非僅 TestClient；`uvicorn ignirelay_gateway.api:app --host 0.0.0.0 --port 8088` 子程序）：
+  ```
+  GET  /api/does-not-exist  no-token    -> 401 {"error":"unauthorized"}
+  GET  /api/does-not-exist  wrong-token -> 401 {"error":"unauthorized"}
+  GET  /api/does-not-exist  valid-token -> 404 {"error":"not_found"}
+  GET  /api                 no-token    -> 401 {"error":"unauthorized"}
+  POST /api/events          no-token    -> 401 {"error":"unauthorized"}
+  POST /api/events          valid-token -> 405 {"error":"method_not_allowed"}  Allow=GET
+  ```
+- **V3 無 hardcoded token/secret（production code）**：`ignirelay_gateway/` 內無 `token=/secret=` 字面量、無 `test-admin-token-do-not-ship`（測試 token 僅在 `tests/`）。
+- **V4 範圍**：gateway `git status --short` 僅 `api.py`/`apistore.py`/`tests/test_api.py`；`docs/API_V1.md` 與 `webapp/` **不在 diff**；App/lab/field-node `git status` 皆 clean。
+
+### deviations
+- **無**。無依賴變更（未動 requirements.txt）、無契約變更、無 BLOCKED。
+- upstream caveat 同 C2：fastapi/starlette 在 Python 3.14 觸發 `asyncio.iscoroutinefunction` DeprecationWarning（不影響、exit 0、未遮蔽）。
+
+### caveat / next
+- 下一棒＝**Owner/Codex 複審本 follow-up**；通過後才放 **C3（webapp 接線）**。施工 AI **不自行開 C3/C4**，未宣稱 Stage C Exit。

@@ -121,6 +121,7 @@ def create_app(config: Optional[GatewayConfig] = None,
     apistore.ensure_sos_acks(conn)
     conn.close()
 
+    _register_middleware(app)
     _register_handlers(app)
     _register_routes(app)
     return app
@@ -132,18 +133,54 @@ def _open_db(request: Request):
     return conn
 
 
-# ── auth dependency (API_V1.md §4) ───────────────────────────────────────────
-def require_token(request: Request) -> None:
+# ── auth (API_V1.md §4) ──────────────────────────────────────────────────────
+def _token_valid(request: Request) -> bool:
+    """True iff the request carries a valid `Authorization: Bearer <token>`.
+
+    Fail-closed if no token is configured; constant-time compare; never logged.
+    A malformed header (missing/other-scheme) is simply invalid.
+    """
     cfg: GatewayConfig = request.app.state.config
     expected = cfg.admin_token or ""
     header = request.headers.get("authorization", "")
     prefix = "Bearer "
     if not header.startswith(prefix):
-        raise ApiError(401, "unauthorized")
+        return False
     token = header[len(prefix):]
-    # fail-closed if no token configured; constant-time compare; never logged.
     if not expected or not hmac.compare_digest(token, expected):
+        return False
+    return True
+
+
+def require_token(request: Request) -> None:
+    """Dependency form for the known endpoints (defence in depth alongside the
+    pre-routing `/api/*` gate in `_api_auth_gate`)."""
+    if not _token_valid(request):
         raise ApiError(401, "unauthorized")
+
+
+def _register_middleware(app: FastAPI) -> None:
+    """Gate the whole `/api/*` namespace BEFORE routing (API_V1.md §4).
+
+    Without this, an unknown `/api/...` path or a wrong-method request falls
+    through to the static catch-all / a partial route match and is answered
+    `404`/`405` with no auth check. C1/C7 require every `/api/*` except
+    `/api/health` to answer `401 {"error":"unauthorized"}` when the token is
+    missing/wrong/malformed — regardless of whether the endpoint exists or the
+    method is correct. Only a *valid* token may proceed to routing (which then
+    yields the real handler, a `404 not_found`, or a `405 method_not_allowed`).
+
+    Returns the §5 envelope directly: exceptions raised in middleware bypass the
+    app's exception handlers, so we must not raise `ApiError` here.
+    """
+
+    @app.middleware("http")
+    async def _api_auth_gate(request: Request, call_next):  # noqa: ANN202
+        path = request.url.path
+        if (path == "/api" or path.startswith("/api/")) and path != "/api/health":
+            if not _token_valid(request):
+                return _error_response(401, "unauthorized")
+        return await call_next(request)
 
 
 def _register_handlers(app: FastAPI) -> None:

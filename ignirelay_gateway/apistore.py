@@ -204,9 +204,16 @@ def sos_active(conn: sqlite3.Connection, now_ms: int) -> list[dict[str, Any]]:
 
 
 # ── presence (API_V1.md §8.6) ────────────────────────────────────────────────
+#
+# "Latest" per person is decided by the (last_seen_ms, event_id) tuple, so equal
+# timestamps break ties on event_id deterministically (API_V1.md §8.6 — "by
+# last_seen_at, tie-break event_id"). The larger event_id wins, matching the
+# stable hex ordering the rest of the API uses. The same tuple key resolves the
+# battery (latest PRESENCE) and location (latest located event) sub-picks so the
+# whole row is deterministic.
 def presence(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT event_type, last_seen_at, source_node_id, anon8, "
+        "SELECT event_id, event_type, last_seen_at, source_node_id, anon8, "
         "lat_1e7, lng_1e7, acc_m, payload_json FROM events "
         "WHERE anon8 IS NOT NULL"
     )
@@ -214,19 +221,22 @@ def presence(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     for r in rows:
         anon8 = r["anon8"]
         ms = iso_to_ms(r["last_seen_at"])
+        key = (ms, r["event_id"])
         a = agg.setdefault(anon8, {
             "anon8": anon8, "last_seen_ms": -1, "last_node": None,
             "battery": None, "lat_1e7": None, "lng_1e7": None, "acc_m": None,
-            "_battery_ms": -1, "_loc_ms": -1,
+            "_seen_key": (-1, ""), "_battery_key": (-1, ""),
+            "_loc_key": (-1, ""),
         })
-        if ms > a["last_seen_ms"]:
-            a["last_seen_ms"] = ms
+        if key > a["_seen_key"]:
+            a["_seen_key"] = key
+            a["last_seen_ms"] = ms  # == max(ms): event_id is only the tie-break
             a["last_node"] = r["source_node_id"]
-        if r["event_type"] == "PRESENCE" and ms > a["_battery_ms"]:
-            a["_battery_ms"] = ms
+        if r["event_type"] == "PRESENCE" and key > a["_battery_key"]:
+            a["_battery_key"] = key
             a["battery"] = _payload(r["payload_json"]).get("battery")
-        if r["lat_1e7"] is not None and ms > a["_loc_ms"]:
-            a["_loc_ms"] = ms
+        if r["lat_1e7"] is not None and key > a["_loc_key"]:
+            a["_loc_key"] = key
             a["lat_1e7"] = r["lat_1e7"]
             a["lng_1e7"] = r["lng_1e7"]
             a["acc_m"] = r["acc_m"]
@@ -240,19 +250,22 @@ def presence(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 def nodes(conn: sqlite3.Connection, now_ms: int, *,
           heartbeat_interval_ms: int, stale_factor: int) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT source_node_id, last_seen_at, payload_json FROM events "
+        "SELECT event_id, source_node_id, last_seen_at, payload_json FROM events "
         "WHERE event_type = 'HEARTBEAT'"
     )
-    latest: dict[str, tuple[int, str]] = {}
+    # latest HEARTBEAT per node by (last_seen_ms, event_id): equal timestamps
+    # break ties on event_id deterministically (API_V1.md §8.7), larger wins.
+    latest: dict[str, tuple[tuple[int, str], str]] = {}
     for r in rows:
         ms = iso_to_ms(r["last_seen_at"])
         nid = r["source_node_id"]
+        key = (ms, r["event_id"])
         cur = latest.get(nid)
-        if cur is None or ms > cur[0]:
-            latest[nid] = (ms, r["payload_json"])
+        if cur is None or key > cur[0]:
+            latest[nid] = (key, r["payload_json"])
     threshold = stale_factor * heartbeat_interval_ms
     out = []
-    for nid, (ms, payload_json) in latest.items():
+    for nid, ((ms, _evid), payload_json) in latest.items():
         p = _payload(payload_json)
         out.append({
             "node_id": nid,

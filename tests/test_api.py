@@ -41,10 +41,13 @@ def _iso_ago(seconds: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
 
 
-def _insert_event(conn, *, event_id, event_type, priority, age_s, source_node,
-                  last_hop="NodeB", anon8=None, safety_state=None,
-                  lat=None, lng=None, acc=None, payload=None):
-    iso = _iso_ago(age_s)
+def _insert_event(conn, *, event_id, event_type, priority, source_node,
+                  age_s=None, iso=None, last_hop="NodeB", anon8=None,
+                  safety_state=None, lat=None, lng=None, acc=None, payload=None):
+    # `iso` pins an exact timestamp (for same-timestamp tie-break tests);
+    # otherwise `age_s` derives one relative to now.
+    if iso is None:
+        iso = _iso_ago(age_s)
     conn.execute(
         "INSERT INTO events (event_id, event_type, priority, first_seen_at, "
         "last_seen_at, source_node_id, last_hop_node_id, expires_at_ms, "
@@ -379,6 +382,114 @@ class RoutingStaticTests(_Base):
         r = self.client.get("/api/health")
         self.assertEqual(r.headers["content-type"],
                          "application/json; charset=utf-8")
+
+
+# ── /api/* auth edge cases (C2-fix — API_V1.md §4) ───────────────────────────
+# The whole /api/* namespace is token-gated BEFORE routing: an unknown path or a
+# wrong method must still answer 401 when the token is missing/wrong, and only a
+# valid token may proceed to the real 404 / 405.
+class ApiAuthEdgeTests(_Base):
+    UNKNOWN = "/api/does-not-exist"
+
+    def test_unknown_api_path_no_token_401(self):
+        r = self.client.get(self.UNKNOWN)
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json(), {"error": "unauthorized"})
+
+    def test_unknown_api_path_wrong_token_401(self):
+        r = self.client.get(self.UNKNOWN,
+                            headers={"Authorization": "Bearer nope"})
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json(), {"error": "unauthorized"})
+
+    def test_unknown_api_path_malformed_bearer_401(self):
+        r = self.client.get(self.UNKNOWN, headers={"Authorization": TOKEN})
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json(), {"error": "unauthorized"})
+
+    def test_unknown_api_path_valid_token_404(self):
+        r = self.client.get(self.UNKNOWN, headers=AUTH)
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.json(), {"error": "not_found"})
+
+    def test_bare_api_no_token_401_then_404_with_token(self):
+        self.assertEqual(self.client.get("/api").status_code, 401)
+        self.assertEqual(self.client.get("/api", headers=AUTH).status_code, 404)
+
+    def test_wrong_method_no_token_401(self):
+        # token wins over method: POST to a GET endpoint with no token -> 401.
+        r = self.client.post("/api/events")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json(), {"error": "unauthorized"})
+
+    def test_wrong_method_valid_token_405_with_allow(self):
+        r = self.client.post("/api/events", headers=AUTH)
+        self.assertEqual(r.status_code, 405)
+        self.assertEqual(r.json(), {"error": "method_not_allowed"})
+        self.assertIn("GET", r.headers.get("allow", ""))
+
+    def test_known_protected_endpoint_not_regressed(self):
+        # valid token still reaches the real handler; health + static stay free.
+        self.assertEqual(
+            self.client.get("/api/events", headers=AUTH).json()["total"], 8)
+        self.assertEqual(self.client.get("/api/health").status_code, 200)
+        self.assertEqual(self.client.get("/").status_code, 200)
+
+
+# ── deterministic tie-break (C2-fix — API_V1.md §8.6 / §8.7) ─────────────────
+# Same last_seen_at, differ only in event_id -> the larger event_id is the
+# deterministic "latest", regardless of insertion order.
+class TieBreakTests(_Base):
+    _ISO = "2026-06-01T00:00:00+00:00"
+
+    def _seed(self, conn):
+        # presence: one person, two PRESENCE at the same instant.
+        _insert_event(conn, event_id="1" * 32, event_type="PRESENCE",
+                      priority="NORMAL", iso=self._ISO, source_node="node-lo",
+                      anon8="ee" * 8, payload={"battery": 11})
+        _insert_event(conn, event_id="2" * 32, event_type="PRESENCE",
+                      priority="NORMAL", iso=self._ISO, source_node="node-hi",
+                      anon8="ee" * 8, payload={"battery": 22})
+        # nodes: one node, two HEARTBEAT at the same instant.
+        _insert_event(conn, event_id="3" * 32, event_type="HEARTBEAT",
+                      priority="STATUS", iso=self._ISO, source_node="node-tb",
+                      payload={"battery": 33})
+        _insert_event(conn, event_id="4" * 32, event_type="HEARTBEAT",
+                      priority="STATUS", iso=self._ISO, source_node="node-tb",
+                      payload={"battery": 44})
+
+    def test_presence_same_timestamp_tiebreak_event_id(self):
+        body = self.client.get("/api/presence", headers=AUTH).json()
+        self.assertEqual(body["total"], 1)
+        row = body["presence"][0]
+        self.assertEqual(row["anon8"], "ee" * 8)
+        self.assertEqual(row["last_node"], "node-hi")  # event_id "2..." > "1..."
+        self.assertEqual(row["battery"], 22)
+
+    def test_nodes_same_timestamp_tiebreak_event_id(self):
+        body = self.client.get("/api/nodes", headers=AUTH).json()
+        self.assertEqual(body["total"], 1)
+        node = body["nodes"][0]
+        self.assertEqual(node["node_id"], "node-tb")
+        self.assertEqual(node["battery"], 44)  # event_id "4..." > "3..."
+
+    def test_tiebreak_independent_of_insertion_order(self):
+        # reinsert reversed; the larger event_id must still win.
+        conn = db.connect(self.db_path)
+        try:
+            conn.execute("DELETE FROM events")
+            conn.commit()
+            _insert_event(conn, event_id="2" * 32, event_type="PRESENCE",
+                          priority="NORMAL", iso=self._ISO, source_node="node-hi",
+                          anon8="ee" * 8, payload={"battery": 22})
+            _insert_event(conn, event_id="1" * 32, event_type="PRESENCE",
+                          priority="NORMAL", iso=self._ISO, source_node="node-lo",
+                          anon8="ee" * 8, payload={"battery": 11})
+        finally:
+            conn.close()
+        row = self.client.get("/api/presence", headers=AUTH).json()["presence"][0]
+        self.assertEqual(row["last_node"], "node-hi")
+        self.assertEqual(row["battery"], 22)
 
 
 # ── real-frame end-to-end (B4 ingest -> API) ─────────────────────────────────

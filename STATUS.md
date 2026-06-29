@@ -347,3 +347,75 @@ packet logs.
 - 任務範圍: **僅 C3（在既有範本上接線）**——不開 C4/C5/C7、不宣稱 Stage C DONE / STAGE-C-EXIT。
 - 將改: `webapp/index.html`（移除 data-sample、依完成例鋪 events/presence/nodes panel、加 token 登入與事件詳情 overlay）、`webapp/app.js`（實作 `apiGet()` token/401/setConn、3 秒輪詢、各頁籤 render、ack/匯出）、`webapp/app.css`（新增 overlay/filter/pager/table 樣式，僅 `var(--ig-*)`）。**不改** `tokens.css`、`docs/API_V1.md`、`api.py`、`apistore.py`、App/lab/field-node。
 - 結束時補 C3 DONE 條目（含 commit hash、§6 gates 輸出、TestClient/headless 證據）。
+
+---
+
+## [2026-06-29] C3 — Web UI 接線 DONE — 執行者：Claude（施工 AI，Owner 授權 C3）
+
+- repo/commit: ignirelay-gateway code `d1b6a3b`（`[C3] wire LAN web dashboard to API`）／本 STATUS commit；開工聲明 `a86f3b2`（C3 START，已讀設計文件）。
+- 任務性質: **僅 C3（在凍結 DL 範本上接線）**——殼未重做、未改 `tokens.css`/`docs/API_V1.md`/`api.py`/`apistore.py`、未碰 App/lab/field-node；**未開 C4/C5/C7，未宣稱 Stage C DONE / STAGE-C-EXIT**。
+- 改動檔（4）：`webapp/index.html`、`webapp/app.js`、`webapp/app.css`（皆改）、`tests/test_webapp.py`（新）。
+
+### 交付（對齊 §7 C3 七頁籤 + DESIGN_LANGUAGE §3）
+- **單一資料路徑**：`app.js` 的 `apiGet()` 為唯一 `fetch()` 呼叫點——Bearer token（localStorage `ig_admin_token`）、401→清 token+重新要求登入、每次成功/失敗都 `setConn()`。POST（ack）與匯出 blob 皆走同一函式（`{method}`/`{raw}` 選項）；範本的刻意 `throw` 已移除（不假回傳）。
+- **token 登入**：首次無 token→登入 overlay；輸入存 localStorage；401→清除並重開 overlay 顯示錯誤。
+- **KPI 列（3 秒輪詢）**：活躍 SOS（`/api/sos/active.total`）/ 24h 事件（`/api/events?since_ms=now-24h` 的 total）/ 在場人員（`/api/presence.total`）/ 節點在線（`!stale` 計數 / 總數）。
+- **SOS 看板**：active 紅（trapped）/黃（injured）卡（anon8、最後可信位置、最後節點、來源、事件 id、已過時間、ack 按鈕）；ack→`POST /api/sos/{id}/ack`（成功則鈕轉「已確認處理」+disabled，session 內維持）；已解除區由 `/api/events?type=SOS` 以**與 `/api/sos/active` 相同的 first_seen LWW 鍵**推導（最新狀態為 safe/unsafe 者）。
+- **事件表**：type/priority 篩選、limit/offset 分頁（50/頁，頁碼+總數）、點列開詳情 overlay（event 摘要 + routes[] + packets[]（passthrough `security_check_status` chip）+ payload）。
+- **人員足跡**：anon8 / 最後節點 / 最後時間（相對+hover 絕對）/ 電量 / 最後可信位置；>10 分鐘 warn chip、>30 分鐘 sos chip。
+- **節點健康**：node_id（stale 加 sos dot）/ 心跳 / 電量 / 太陽能 / 佇列 / 儲存 / 在線·離線 chip；stale 排前。
+- **匯出**：CSV / JSON 下載（經 `apiGet` raw + blob）。
+- **位置文案鐵則（§3.6）**：一律「最後可信位置 / 推估」，無「目前位置」；無 GPS 時顯示「依最後節點推估」、不臆造座標。
+
+### 驗證（G17：原樣指令 + exit code + 輸出）
+- **V1 GATE-GW**：原樣 `python -m unittest discover -s tests`（於 ignirelay-gateway）→ **exit 0**：
+  ```
+  Ran 77 tests in 2.675s
+
+  OK
+  [B4] lora negative frames: 11
+
+  [B4] lora positive frames: 51 (event=45, ack=6)
+  [B4] lora total vectors: 62
+  ```
+  77 = 73（既有，全數續綠）+ **4 新**（`tests/test_webapp.py`：static 200 / shell+overlay 在 / 無 data-sample / apiGet 已接非 throw / 單一 `await fetch(` 呼叫點）。
+- **V2 DESIGN_LANGUAGE §6 enforcement gates（逐字、皆期望空）**（於 ignirelay-gateway）：
+  ```
+  grep -rn "linear-gradient\|radial-gradient" webapp/                                    → 無輸出，exit 1（clean）
+  grep -rn "googleapis\|cdn\.\|unpkg\|jsdelivr\|fontawesome" webapp/                      → 無輸出，exit 1（clean）
+  grep -rEn "https?://" webapp/ --include=*.html --include=*.css --include=*.js | ...     → 無輸出，exit 1（clean）
+  grep -rn "#[0-9a-fA-F]\{6\}\|#[0-9a-fA-F]\{3\}\b\|rgb(" webapp/index.html webapp/app.js → 無輸出，exit 1（clean）
+  python -c "<§6 emoji 掃描>"                                                             → 無輸出，exit 0（clean）
+  ```
+- **V3 C3 DoD D4（data-sample == 0）**：原樣 `grep -n "data-sample" webapp/index.html` → **無輸出，exit 1（0 行）**。（全 repo 僅 `webapp/DESIGN_README.md` 提及該字串＝描述 gate 本身的規範文件，非 UI 檔。）
+- **V4 C3 DoD D1（零外部 URL）**：`grep -rn "http://\|https://" webapp/` → 僅相對路徑（`/api/*`）與註解；零外部 URL。
+- **V5 端對端 API 流（live uvicorn + 種子資料）**：seed＝標準 `_seed`（2 active SOS=trapped+injured、1 resolved、4 presence、node-1 fresh+node-9 stale）：
+  ```
+  health (no token)        : 200 ok v1
+  events (no token)        : 401 {"error":"unauthorized"}
+  events (token)           : 200 total=8
+  sos/active (token)       : 200 total=2 first=trapped
+  presence (token)         : 200 total=4
+  nodes (token)            : 200 online=1 total=2
+  export.csv (token)       : 200 header=event_id,event_type,priority,...
+  GET / (static, no token) : 200（含「場域管理台」）
+  ```
+- **V6 headless 瀏覽器 UI（Claude Preview，真 ASGI uvicorn:8090 + 種子 DB）**：
+  - 載入無 token → 登入 overlay 顯示、`kpi-sos="—"`、`ver="v1"`（`/api/health` 免 token 通）。
+  - 填 token 送出 → `loginVisible=false`、localStorage 存 `c3-demo-token`、KPI 更新為 SOS=2 / 事件=8 / 人員=4 / 節點=1/2、active 卡 2 張（首張「受困 RED」）、已解除 1 張。
+  - 事件頁：8 列、頁碼「1–8 / 8」、優先級 chip；點列開詳情 overlay（摘要 9 欄 + routes/packets/payload 區塊）。
+  - 人員頁：4 列（電量 80%/50%/—）；節點頁：node-9「離線」（stale 排前）/ node-1「在線」。
+  - ack：點「確認處理」→「已確認處理」(disabled)；種子 DB `sos_acks` 寫入 1 列（event=aaaa…2）＝POST 真落地。
+  - 截圖證據：登入閘、SOS 看板（含 KPI/active/resolved）、事件詳情 overlay（已附於回報）。
+- **V7 無 hardcoded token/secret**：`grep -rniE "admin_token *[:=].../c3-demo-token/test-admin-token" webapp/` → 無輸出，exit 1。`ig_admin_token` 僅為 localStorage 鍵名、非 secret。
+- **V8 範圍**：gateway `git status` 僅 `webapp/{index.html,app.js,app.css}`+`tests/test_webapp.py`；`tokens.css`/`docs/API_V1.md`/`api.py`/`apistore.py` **不在 diff**；App/lab/field-node 皆 clean（headless 驗證用的暫時 `IgniRelay/.claude/launch.json` 已刪除、App 復原 clean）。
+
+### deviations / 已知限制（皆 UI 層、無一需 BLOCKED、未改契約）
+- **D-1 已解除 SOS 為前端推導**：API v1 僅 `/api/sos/active` 回 active；已解除卡由 `/api/events?type=SOS` 以與 server 相同的 first_seen LWW 鍵在前端分桶（最新狀態 safe/unsafe）。為唯讀視圖推導，**不重算 B4 安全欄位、不開第二條 fetch（仍走 apiGet）**。
+- **D-2 ack 狀態 session-local**：v1 無 GET acks 端點，故「已確認」以前端 Set 維持於本 session；重整後不持久（不影響 SOS 本體；可於 C6 強化）。
+- **D-3 種子事件無 routes/packets**：`_seed` 直接寫 events 表，故詳情 routes/packets 顯「（無）」；真幀（B4 ingest）之 routes/packets 由 `test_api.RealFrameTests` 證實會填入並顯示。
+- **D-4 視覺/跨機驗收**：C3 DoD D3 明定視覺驗收＝USER-GATE（C5 一併）；本刀提供 headless 單機證據，**未宣稱** USER-GATE。
+
+### caveat / next
+- C3 為單機 LAN 接線（TestClient + 本機 uvicorn + headless 瀏覽器驗證）；跨機瀏覽器/SOS ≤5 秒浮現屬 **C4（即時看板 E2E）/ C5（LAN 部署 USER-GATE）**。
+- 下一棒＝**Owner/Codex 審查 C3**；通過後才放 C4。施工 AI **不自行開 C4/C5/C7**，未宣稱 Stage C Exit。

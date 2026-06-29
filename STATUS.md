@@ -419,3 +419,39 @@ packet logs.
 ### caveat / next
 - C3 為單機 LAN 接線（TestClient + 本機 uvicorn + headless 瀏覽器驗證）；跨機瀏覽器/SOS ≤5 秒浮現屬 **C4（即時看板 E2E）/ C5（LAN 部署 USER-GATE）**。
 - 下一棒＝**Owner/Codex 審查 C3**；通過後才放 C4。施工 AI **不自行開 C4/C5/C7**，未宣稱 Stage C Exit。
+
+---
+
+## [2026-06-29] C4 — 即時看板 E2E（gateway 側）DONE — 執行者：Claude（施工 AI，Owner 授權 C4，C3 已簽核）
+
+- repo/commit: ignirelay-gateway code `f3751bd`（`[C4] live gateway follow-ingest pipeline`）／本 STATUS commit。**搭配 lab `c5ec34b`（`[C4] live-out support for real stack E2E`）。**
+- 前置: C1/C2/C2-fix/C3 皆 DONE + Owner/Codex 簽核。
+- 任務性質: **僅 C4（live pipeline）**——未開 C5/C7、未宣稱 Stage C DONE / STAGE-C-EXIT。
+- 改動檔（2）：`ignirelay_gateway/cli.py`（+`ingest --follow`）、`tests/test_live_pipeline.py`（新）。**未改** `api.py`/`apistore.py`/`db.py`/`docs/API_V1.md`/`webapp/`。
+
+### 交付（對齊 §7 C4）
+- **`ingest --follow <jsonl>`（cli.py）**：tail/serial-stream 模式，檔案每被 append 一行 frame 就走**同一條 B4 `ingest_frame`**（真 CRC/MAC/ttl/replay 驗證 → canonical upsert / packet_logs）。**不直接寫 events 表、不繞過驗證**。預設長跑（live gateway）；`--idle-timeout N` 供測試 harness 乾淨自終止（亦可由 harness terminate）。follow 迴圈放在 cli.py，故 `db.py` 零改。
+- **`tests/test_live_pipeline.py`（新）**：C4 真 live E2E。真 subprocess 啟 `uvicorn` API server + `ingest --follow` + lab `e2e_real_stack --live-out`（兩顆**真 C node bsim** exe + LoRa hub）；輪詢 `/api/sos/active`（HTTP），斷言 **SOS 從 frame 進 feed 到 API 可見 ≤ 5 秒**（wall-clock 時間戳相減，門檻未放寬）；另斷言 `/api/presence`、`/api/nodes` 有資料。`/api/nodes` 用的合法 HEARTBEAT frame 由**同一條 follow feed** 注入（corpus `heartbeat_flags00_ttl1`，**非直接 seed DB**）——因 e2e node runtime 不自然產生 HEARTBEAT（誠實記錄）。缺 bsim exe 時 **skip（不假裝通過）**，與 B7/B8 real-stack gate 同模式；正式 gate 在 WSL 跑 bsim。
+
+### 驗證（G17：原樣指令 + exit code + 輸出）
+- **V1 GATE-GW（Windows）**：`python -m unittest discover -s tests` → **`Ran 78 tests ... OK (skipped=1)`，exit 0**。78 = 77（既有全綠）+ 1（live test，Windows 無 bsim exe → skip）。
+- **V2 C4 live test（WSL2，真 bsim：`IGNIRELAY_NODE_EXE=/root/b7_app_bsim/ignirelay-field-node/zephyr/zephyr.exe`，跑 `/mnt/c` repos，venv 裝附錄 F pin 的 fastapi/uvicorn/httpx + 繼承系統 cryptography 41.0.7）**：原樣 `python -m unittest discover -s tests -p test_live_pipeline.py -v` → **兩次連續 PASS、exit 0**：
+  ```
+  test_sos_visible_within_5s ... ok
+  Ran 1 test in 1.5s
+  OK
+  [C4] SOS feed->API latency_ms=132.1 (budget 5000 ms) event_id=0cc2e83997f723cc9e63dd54d1b6d500   # run 1
+  [C4] SOS feed->API latency_ms=134.3 (budget 5000 ms) event_id=0cc2e83997f723cc9e63dd54d1b6d500   # run 2（重現）
+  ```
+  事件鏈為真：lab 兩顆真 C node bsim 簽真 LORA-WIRE frame（LORA_TX 證據在 nodeA.out）→ live feed → `ingest --follow` 真 B4 驗證 → SQLite → uvicorn `/api/sos/active`（trapped）。
+- **V3 follow-ingest 真實性（Windows plumbing smoke，corpus frame 當 producer，無 node）**：live append presence+heartbeat+sos → `ingest --follow` → API：`/api/sos/active` latency≈187ms total=1 first=trapped、`/api/presence`=2、`/api/nodes`=1、`/api/events`=3。證實 follow→真 B4→DB→API 整條路非假（不依賴 bsim 亦成立）。
+- **V4 範圍**：gateway `git status` 僅 `cli.py`+`tests/test_live_pipeline.py`；`api.py`/`apistore.py`/`db.py`/`docs/API_V1.md`/`webapp/` 不在 diff；App/field-node clean。
+
+### deviations / 已知限制（皆無需 BLOCKED）
+- **D-1 執行環境**：bsim node exe 為 Linux i386 ELF，**僅能在 WSL2 跑**（Windows native 無法 exec）；故 C4 live test 在 Windows GATE-GW **skip**、在 WSL2 真跑（與 B7/B8 同）。WSL2 venv 安裝的 fastapi/uvicorn/httpx 為**附錄 F 既白名單**版本（0.111.1/0.30.6/0.27.2，與 Windows requirements.txt 同 pin），非新依賴。
+- **D-2 HEARTBEAT 注入**：e2e 真 node runtime 不發 HEARTBEAT，故 `/api/nodes` 用 corpus 合法 HEARTBEAT frame **經同一 follow feed** 注入（非 seed DB）——符合任務指定路徑。
+- **D-3 修一個自身 bug**：初版 `stream_e2e_real_stack` 會 truncate live-out 檔（誤抹掉 test 先寫入的 HEARTBEAT 行並使 follow 讀取位移失準）→ 改為 append-only（不 truncate caller-owned feed）。已於 lab `c5ec34b` 修正並重現綠。
+
+### caveat / next
+- C4 為 WSL2 單機 live（真 node bsim + 本機 uvicorn）；**跨機瀏覽器 ≤5 秒實看屬 C5 USER-GATE**（未宣稱）。
+- 下一棒＝**Owner/Codex 審查 C4**；通過後才放 C5/C6/C7。施工 AI **不自行開 C5/C7**，未宣稱 Stage C Exit。

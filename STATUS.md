@@ -155,3 +155,60 @@ packet logs.
 ### caveat / next
 - B4 為純模擬端到端（lab 真幀 → gateway 真驗證）；尚無真 LoRa 硬體（Stage D）。
 - 下一棒：**B5（Zephyr/NCS 環境，ENV-GATE）／B6（field-node 真實作）**——本刀未開工。
+
+---
+
+## [2026-06-29] C1 — LAN HTTP API v1 規格凍結 READY FOR OWNER REVIEW — 執行者：Claude（施工 AI，Owner 授權 C1）
+
+- repo/commit: ignirelay-gateway code `8afe99b`（`[C1] freeze LAN HTTP API v1 contract`）／本 STATUS commit。
+- 前置: B4 DONE（`aa70db5`，真 LORA-WIRE 幀 ingest + SQLite schema）。
+- 任務性質: **僅 C1（規格凍結）**——docs-only，零 server code、零 webapp 改動、零 B4 schema/安全語意改動。
+- 交付: `docs/API_V1.md`（contract rev `gateway-api-v1-1`）。MASTER_EXECUTION_PLAN 附錄 B「`docs/API_V1.md`（gateway repo）C1 產出後凍結」就位，待 Owner/Codex 簽核後正式 G6 凍結。
+
+### API_V1.md 摘要
+- Base `http://<gateway-host>:8088`；靜態 web 在 `/`（沿用凍結 `webapp/`），API 在 `/api/*`。
+- 驗證：`Authorization: Bearer <admin_token>`（來源 gitignored `gateway_config.json`，常數時間比對、不入 log）；
+  `/api/health` 與靜態資產免 token；其餘 `/api/*` 缺/錯 token 一律 `401 {"error":"unauthorized"}`。
+- 慣例（§3）：時間一律 epoch ms（`*_ms`；B4 存 ISO-8601 UTC，API 層序列化時轉換，不改 DB）；座標 `lat_1e7/lng_1e7` 整數（÷1e7 得度）；缺值一律 `null`，**禁止偽造座標/時間/身分**（Owner 紅線）；JSON `application/json; charset=utf-8`。
+- 錯誤模型（§5）：`{"error":<code>,"detail"?}`；`400 bad_request`／`401 unauthorized`／`404 not_found`／`405 method_not_allowed`／`500 internal`。
+- 分頁/篩選（§6）：`since_ms`(>，增量輪詢)／`type`／`priority`／`limit`(1..500，預設 100)／`offset`(≥0)；list 回 `{<key>:[...],total}`，`total`＝套用 limit/offset 前的全集數。
+- 端點（§8，每個含 auth/params/response schema/error/與 B4 DB 欄位對應/排序+分頁/範例 req+resp）：
+  `GET /api/health`、`GET /api/events`、`GET /api/events/{id}`（+routes[]+packets[]）、`GET /api/sos/active`（anon8 LWW，safety∈{injured(3),trapped(4)}）、`POST /api/sos/{id}/ack`（寫新增 `sos_acks` 稽核表，不上 wire）、`GET /api/presence`、`GET /api/nodes`（HEARTBEAT 衍生 + `stale`）、`GET /api/export.csv`、`GET /api/export.json`。
+- 列舉表（§7）：event_type／priority／safety_state／security_check_status 字面值對齊 `wire.py`＋App `SafetyState`；新增 additive `sos_acks` 表 schema（C2 建立，不動 B4 三表）。
+- 雲端孿生前向相容（§9）：response/error schema 兩形態共用；LAN 路徑 `/api/<resource>` 無前綴＝本閘道唯一場域；Stage E 以 `/api/v1/fields/{field_id_hex}/...` **路徑前綴**擴充（已保留、C2 禁用）；**v1 不定義也不接受任何 field/scope query 參數**（field 語意不藏進 query）。
+
+### 驗證（G17：原樣指令 + exit code + 輸出）
+- **V1（C1 DoD：文件無 TBD/TODO_CONTRACT/PLACEHOLDER）**：原樣
+  `grep -n "TBD\|TODO_CONTRACT\|PLACEHOLDER" docs/API_V1.md` → **無輸出，grep_exit=1（1=clean/no-match）**。
+  （另掃 `grep -nE "TODO|FIXME|XXX" docs/API_V1.md` → 無輸出，exit 1。）
+- **V2（GATE-GW 維持綠；docs-only 不影響）**：原樣 `python -m unittest discover -s tests` → **exit 0**：
+  ```
+  ----------------------------------------------------------------------
+  Ran 26 tests in 0.060s
+
+  OK
+  [B4] lora negative frames: 11
+
+  [B4] lora positive frames: 51 (event=45, ack=6)
+  [B4] lora total vectors: 62
+  ```
+
+### deviations / 已知限制（§10，已書面記錄供 Owner/Codex 審；皆 API 層可解，無一需 BLOCKED）
+- **D-1 時間單位**：B4 `events.first_seen_at/last_seen_at` 等為 ISO-8601 UTC 文字；API 對外一律 epoch ms，於序列化時轉換（`round(fromisoformat().timestamp()*1000)`）。**不改任何 DB 欄位或 B4 資料語意**；B4 CLI `export` 之 ISO 輸出維持不變，API 之 export（§8.8/8.9）用 epoch ms 與 JSON API 一致。
+- **D-2 `/api/sos/active` LWW 排序鍵**：B4 `events` schema **未持久化作者 HLC**（無 `hlc_ms` 欄、`replay_epoch` 為 NULL），故 active 判定以 gateway 收幀時間 `first_seen_at` 為 LWW 鍵。單閘道 LAN 視圖足夠；若日後需作者-HLC 排序＝B4 schema 變更（走 G6）+ 本契約 rev bump，**不在 C1 自行加欄位**。
+- **D-3 節點 stale**：B4 無節點註冊表/心跳節律；`/api/nodes` 的 `stale` 由 gateway config 常數（`node_heartbeat_interval_ms` 預設 300000、`node_stale_factor` 預設 3 ⇒ 15 分）計算＝營運參數，非 wire 契約。
+- **D-4 `raw_frame_hex` 於 `/api/events/{id}` packets 揭露**：為已驗證 LORA-WIRE 幀位元（含 mac8 但**無金鑰素材**；`lora_mac_key`/`field_join_secret` 不入幀），對已驗證 admin 揭露安全且利於除錯；secret 仍僅在 gitignored config（G14）。
+- **D-5 `expires_at_ms`/`replay_epoch` v1 恆 `null`**：B4 未填，API 原樣呈現、不臆造。
+
+### 範圍紀律 / 紅線（全數遵守）
+- **未實作 API server**（無 FastAPI/uvicorn code）——屬 C2。
+- **未改 webapp**——屬 C3。
+- **未改 App frozen contracts / B1 vectors / LORA-WIRE / provisioning / lab / field-node**；App repo 全程未觸碰。
+- **未新增 Stage E 雲端端點**——僅 forward-compatible 設計。
+- production code 無 hardcode token/secret；token 來源 gitignored config。
+- **未宣稱 Stage C DONE / STAGE-C-EXIT**；C2/C3 未開工。
+- C1 與 B4 gateway schema/security 結果**無衝突需 BLOCKED**（§10 五點皆 API 層解，未改 B4 契約或資料語意）。
+
+### next
+- 等 Owner/Codex 審查 `docs/API_V1.md`。通過後：附錄 B 正式 G6 凍結本檔 → 才放 **C2（API server 實作）**。
+- 施工 AI **不自行開 C2**（Owner 規則）。

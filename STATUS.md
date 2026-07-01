@@ -487,3 +487,30 @@ packet logs.
 ### caveat / next
 - C5 現況＝**READY-FOR-USER-GATE**；實機跨機瀏覽器驗收與 §9 四項證據**由 Owner 回填**方滿足 DoD。
 - 下一棒＝**Owner 執行 C5 LAN 驗收並回填證據表**。施工 AI **不自行開 C6/C7**、**未宣稱 C5 USER-GATE PASS、未宣稱 Stage C Exit**（Stage C Exit 另需 C1–C5、C7 全 DONE，§7.8）。
+
+---
+
+## [2026-07-01] C5 — no-BOM 文件修正（Owner 退修）READY-FOR-USER-GATE — 執行者：Claude（施工 AI）
+
+- repo/commit: ignirelay-gateway doc `f702d97`（`docs: fix C5 PowerShell JSONL no-BOM append`）／本 STATUS commit。
+- 任務性質: **僅 C5 follow-up（文件指令 bug 補修）**——未開 C6/C7、未宣稱 C5 USER-GATE PASS / Stage C Exit。**現況仍＝READY-FOR-USER-GATE**。
+- 改動檔（1）：`docs/DEPLOY_LAN.md`。**未改** 任何 code / `docs/API_V1.md` / `webapp/` / B1/B4/C4。
+
+### 問題（Owner 實測抓到）
+- `docs/DEPLOY_LAN.md` 路徑 B 原用 `Add-Content -Path data\live_feed.jsonl -Encoding utf8 -Value ...`。**Windows PowerShell 5.1 的 `-Encoding utf8` 會在檔首寫入 UTF-8 BOM（`EF BB BF`）**，gateway ingest 讀 JSONL 第一行即 `JSONDecodeError: Unexpected UTF-8 BOM (decode using utf-8-sig)`。Owner 照文件實跑會失敗。
+
+### 修正
+- 路徑 B §6-B 的 append 範例改為 **.NET no-BOM 寫法**：`New-Item -ItemType Directory -Force data` + `[System.IO.File]::AppendAllText($feed, $line + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))`；並加註「不要用 `Add-Content -Encoding utf8`」的原因。
+- §8 troubleshooting 新增一列：`Unexpected UTF-8 BOM` → 說明 PS 5.1 `-Encoding utf8`／編輯器存檔會加 BOM，用 no-BOM append 重建 feed，config 一律由 `config-init` 產生（不手改編碼）。
+
+### 驗證（G17：原樣指令 + exit code + 輸出）
+- **V1 PS 5.1 位元組實證（PSVersion 5.1.26100.8655）**：`Add-Content -Encoding utf8` → 檔首 `EF BB BF`（BOM）；`AppendAllText(..., UTF8Encoding($false))` → 檔首 `7B 22 66`（`{"f`，no-BOM）。
+- **V2 ingest 對照**：**BOM feed** → `python -m ignirelay_gateway.cli --config <demo> ingest --input <feed>` **rc 1**，`json.decoder.JSONDecodeError: Unexpected UTF-8 BOM`（重現 Owner bug）；**no-BOM feed** → **rc 0**、`by_security_check_status={"ok":1}`、`canonical_events=1`、`ingested=1`。
+- **V3 API（env-var demo config → TestClient）**：`GET /api/sos/active` **無 token→401**、**帶 demo token→200** 且 `total=1`、`active[0].safety_label=trapped`。
+- **V4 GATE-GW**：`python -m unittest discover -s tests` → **`Ran 78 tests ... OK (skipped=1)`，exit 0**（未退化）。
+- **V5 佔位字閘**：`grep -nE "TBD|TODO_CONTRACT|PLACEHOLDER" docs/DEPLOY_LAN.md` → **0 行**。
+- **V6 範圍**：gateway `git status` 僅 `docs/DEPLOY_LAN.md` + 本 STATUS；code/`docs/API_V1.md`/`webapp/` 不在 diff；App/lab/field-node clean。
+
+### caveat / next
+- C5 現況＝**READY-FOR-USER-GATE**（文件已可照跑）；實機跨機瀏覽器驗收與 §9 四項證據仍**由 Owner 回填**方滿足 DoD。
+- 下一棒＝**Owner 執行 C5 LAN 驗收並回填證據表**。施工 AI **不自行開 C6/C7、未宣稱 C5 USER-GATE PASS / Stage C Exit**。

@@ -539,3 +539,37 @@ packet logs.
 ### caveat / next
 - C6 DONE（純測試 + 文件、零 code 變更；契約本就達標，係加固+範圍澄清）。
 - **未宣稱 Stage C Exit**（另需 C1–C5、C7 全 DONE）。接續 C7 安全基線。
+
+---
+
+## [2026-07-01] C7 — 安全基線檢查 READY-FOR-USER-GATE — 執行者：Claude（施工 AI，Owner 授權 C6+C7）
+
+- repo/commit: ignirelay-gateway code `9994269`（`[C7] security baseline checklist and tests`）／本 STATUS commit。
+- 任務性質: **C7 安全基線**。C5 仍 **READY-FOR-USER-GATE**（未動其結論）；**未宣稱 Stage C Exit**。
+- 改動檔（2，皆新增）：`docs/SECURITY_BASELINE_C7.md`、`tests/test_security_baseline.py`。**未改** 任何 code / `docs/API_V1.md`（凍結）/`api.py`/`apistore.py`/`webapp/`。
+
+### 交付 — `docs/SECURITY_BASELINE_C7.md`（8 項逐條證據）
+- **C7-1 token 必填 + fail-closed**：正確 Bearer 全 200；`admin_token=""` 時受保護端點連帶 Bearer 一律 401（空 token 永不通過）。
+- **C7-2 `/api/*`（除 health）壞 token 全 401**：pre-routing `_api_auth_gate` gate 整個 `/api/*`（含裸 `/api`）；8 種壞 header shape × 6 端點、未知路徑、錯 method 皆先 401，valid token 才進 routing 回真 404/405。
+- **C7-3 靜態/健康免 token、其餘需 token**：`/`=200、`/api/health`=200；webapp 單一 `apiGet()` 401→清 token 重登（C1/C2/C3 一致）。
+- **C7-4 bind/防火牆/LAN 曝險**：DEPLOY_LAN.md §1/§4/§5（`--host 0.0.0.0`、單一入站規則、LAN-only、公用網路警語）。
+- **C7-5 secrets 不入版控**：`.gitignore` 覆蓋 data//exports//gateway_config.json/*.config.local.json；`git log ... -- gateway_config.json` 空（從未進版控）；`.py` 歷史無 token 字面值；工作區無 config/db。
+- **C7-6 log 不含 secret**：capturing-logger 測試證 token 不入任何 log record；`api.py` 無記錄 Authorization 之敘述；常數時間比較。
+- **C7-7 webapp 無外部網路依賴**：`grep -rniE "https?:" webapp/`→NONE；無 CDN/analytics；單一相對 `/api/*` fetch。**DevTools 零外網請求截圖＝USER-GATE，Owner 回填（§9）**。
+- **C7-8 回應/匯出不外洩 secret 欄位**：白名單鍵、無 token/secret 字樣（C6 + 本刀測試）。
+
+### 交付 — `tests/test_security_baseline.py`（12 案）
+- `AuthMatrixTests`（9）：每受保護 GET 拒 8 種壞 auth、valid token 放行、ack 寫入需 token、未知路徑/裸 api/錯 method 先被 gate、靜態與 health 開放、回應本文無 token。
+- `FailClosedTests`（2）：空 config token → 全 401（含 `Bearer `/`Bearer x`）、health 仍開放。
+- `NoSecretInLogsTests`（1）：跑成功/失敗/無-token 認證，斷言 token 不入 log。
+- 重用 `test_api.py` 種子 fixtures，非重複既有 auth 測試而係列舉完整矩陣供 checklist 引用。
+
+### 驗證（G17）
+- **V1 GATE-GW**：`python -m unittest discover -s tests` → **`Ran 101 tests ... OK (skipped=1)`，exit 0**（89→101，+12 security）。
+- **V2 佔位字閘**：`grep -rnE "TBD|TODO_CONTRACT|PLACEHOLDER" docs/SECURITY_BASELINE_C7.md docs/DEPLOY_LAN.md` → **0 行**。
+- **V3 embedded 證據可重現**：`git log ... -- gateway_config.json`＝空；token 字面值 grep＝無；`grep -rniE "https?:" webapp/`＝NONE。
+- **V4 範圍**：gateway `git status` 僅本二新增檔（+本 STATUS）；`docs/API_V1.md`/code/`webapp/` 不在 diff；App/lab/field-node clean。
+
+### caveat / next
+- C7 現況＝**READY-FOR-USER-GATE**：8 項中 7 項全自動證明 DONE；**唯 C7-7 的 DevTools 零外網請求截圖為 USER-GATE，待 Owner 回填**（§9，AGENT 未代填）。
+- **未宣稱 C7 全 DONE、未宣稱 C5 USER-GATE PASS、未宣稱 Stage C Exit。** Stage C Exit 前置＝C1–C5 + C7 全 DONE（§7.8）；目前仍卡 **C5（Owner LAN 驗收）** 與 **C7-7（Owner DevTools 截圖）** 兩個 USER-GATE。兩者可於晚上同一輪一起補。

@@ -514,3 +514,28 @@ packet logs.
 ### caveat / next
 - C5 現況＝**READY-FOR-USER-GATE**（文件已可照跑）；實機跨機瀏覽器驗收與 §9 四項證據仍**由 Owner 回填**方滿足 DoD。
 - 下一棒＝**Owner 執行 C5 LAN 驗收並回填證據表**。施工 AI **不自行開 C6/C7、未宣稱 C5 USER-GATE PASS / Stage C Exit**。
+
+---
+
+## [2026-07-01] C6 — 匯出強化 DONE — 執行者：Claude（施工 AI，Owner 授權 C6+C7）
+
+- repo/commit: ignirelay-gateway code `8d72311`（`[C6] export regression matrix and scope docs`）／本 STATUS commit。
+- 任務性質: **C6（選配、可後移）**。C5 仍 **READY-FOR-USER-GATE**（未動其結論）；**未宣稱 Stage C Exit**。
+- 改動檔（2）：`tests/test_api.py`（+ExportFilterMatrixTests 11 案）、`docs/DEPLOY_LAN.md`（§7 匯出範圍註記）。**未改** `docs/API_V1.md`（凍結）/`api.py`/`apistore.py`/`webapp/`。
+
+### 契約判定（G6：以 C1 為準，未改凍結契約）
+- C1 凍結契約（API_V1.md §8.8/§8.9/§6）已明定匯出篩選 = **`since_ms`/`type`/`priority`**、`limit`/`offset` 忽略、CSV 14 欄固定表頭、`first_seen_ms ASC, event_id ASC` 排序、錯誤 400/401/405。**此契約在 C2 已完整實作**——故 C6 **零 filter-code 變更**，價值在「回歸測試矩陣 + 範圍文件」。
+- Owner C6 指令列的 `node_id`/`field_id` **不新增為匯出篩選**：`field_id` 為 **Stage E 保留參數**（§9），v1 對未知參數靜默忽略；新增即改凍結契約 → 依「以 C1 為準」不做（非 BLOCKED，係 C1 本就未定義）。**PDF 明確延後（future/非 v1）**——契約 §Non-goals 已載。
+
+### 交付
+- **ExportFilterMatrixTests（11 案）**：①兩格式 auth-required（無 token→401 `{"error":"unauthorized"}`）②CSV 首列＝凍結 14 欄字串③CSV/JSON 同篩選集合一致（count + event_id 集合，跑 4 種 filter）④篩選計數（全 8／type=SOS 4／priority=SOS_YELLOW 2／SOS+SOS_RED 1）⑤空集合確定性（CSV 只剩表頭、JSON `{events:[],total:0,exported_ms:int}`）⑥`limit`/`offset` 被忽略（含 malformed `limit=abc&offset=-9` **不** 400）⑦排序 ASC（first_seen 單調不減）⑧`since_ms` 浮水印（未來值→空、0→全 8；CSV/JSON 一致）⑨malformed 參數（type/priority/since_ms 壞值）兩端點皆 400 `bad_request`+§5 `detail`⑩無 secret 外洩（匯出 JSON 事件鍵＝白名單、無 TOKEN/`secret` 字樣；CSV 欄位＝白名單）⑪未知參數（`field_id`/`node_id`/`foo`）靜默忽略、不當篩選不報錯（§9 前向相容）。
+- **docs/DEPLOY_LAN.md §7**：匯出範圍註記（支援參數、limit/offset 無效、排序、白名單無 secret、node_id/field_id 不在 v1＝field_id→Stage E、PDF 延後）。
+
+### 驗證（G17）
+- **V1 GATE-GW**：`python -m unittest discover -s tests` → **`Ran 89 tests ... OK (skipped=1)`，exit 0**（78→89，+11 export matrix）。
+- **V2 佔位字閘**：`grep -nE "TBD|TODO_CONTRACT|PLACEHOLDER" docs/DEPLOY_LAN.md` → **0 行**。
+- **V3 範圍**：gateway `git status` 僅 `tests/test_api.py`+`docs/DEPLOY_LAN.md`（+本 STATUS）；`docs/API_V1.md`/`api.py`/`apistore.py`/`webapp/` 不在 diff；App/lab/field-node clean。
+
+### caveat / next
+- C6 DONE（純測試 + 文件、零 code 變更；契約本就達標，係加固+範圍澄清）。
+- **未宣稱 Stage C Exit**（另需 C1–C5、C7 全 DONE）。接續 C7 安全基線。

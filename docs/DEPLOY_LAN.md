@@ -209,7 +209,18 @@ feed→API 延遲約 130 ms（門檻 5000 ms）。
    python -m ignirelay_gateway.cli --config gateway_config.demo.json ingest --follow data\live_feed.jsonl
 
    # 終端 3：append 一筆真 SOS corpus frame（取 fake_packets 內第一行 SOS，或以下範例）
-   Add-Content -Path data\live_feed.jsonl -Encoding utf8 -Value '{"frame_hex": "110083b7a8ed0800060001d063f6891caf42d568fb8e21b447da6d0101c0533cd6960100001622334455667788990401dde1eb0e216975480c001e00adca768cab91dd49d4b5", "last_hop_node_id": "NodeB", "observed_at_ms": 100}'
+   #
+   # ⚠️ 不要用 `Add-Content -Encoding utf8`：Windows PowerShell 5.1 會寫出 UTF-8
+   #    BOM，gateway 讀 JSONL 第一行時會 `JSONDecodeError: Unexpected UTF-8 BOM`。
+   #    改用 .NET AppendAllText + UTF8Encoding($false)（no-BOM）：
+   New-Item -ItemType Directory -Force data | Out-Null
+   $feed = Join-Path (Get-Location) "data\live_feed.jsonl"
+   $line = '{"frame_hex":"110083b7a8ed0800060001d063f6891caf42d568fb8e21b447da6d0101c0533cd6960100001622334455667788990401dde1eb0e216975480c001e00adca768cab91dd49d4b5","last_hop_node_id":"NodeB","observed_at_ms":100}'
+   [System.IO.File]::AppendAllText(
+     $feed,
+     $line + [Environment]::NewLine,
+     [System.Text.UTF8Encoding]::new($false)
+   )
    ```
 
 **預期**：follow-ingest 完成驗證（`security_check_status = ok`）寫入 events；
@@ -240,6 +251,7 @@ python -m ignirelay_gateway.cli export --json exports\events.json --csv exports\
 | `curl 127.0.0.1:8088` 通、但 LAN IP 不通 | 幾乎都是防火牆或 `--host` 綁定問題（見上）。先在閘道主機用 `http://<gateway-ip>:8088` 自測。 |
 | `[Errno 10048] address already in use` / port 被占用 | 8088 已被占。查占用：`Get-NetTCPConnection -LocalPort 8088`；換 port（如 `--port 8090`，記得防火牆與 URL 同步改）或關掉舊 uvicorn。 |
 | SOS 沒浮現 | ① feed 檔路徑是否與 `--follow` 同一個檔。② frame 的 field secret 未加入 `field_secrets_b64`（`packet_logs` 會顯 `no_field`）。③ 路徑 A：`IGNIRELAY_NODE_EXE` 未設或非 WSL2。用 `python -m ignirelay_gateway.cli list` 看 events 是否落地。 |
+| `JSONDecodeError: Unexpected UTF-8 BOM` | JSONL（或 config）被 PowerShell／編輯器寫成帶 BOM 的 UTF-8。`Add-Content -Encoding utf8`（PS 5.1）與部分編輯器「以 UTF-8 儲存」都會加 BOM。用 §6-B 的 no-BOM 寫法（`[System.IO.File]::AppendAllText(..., [System.Text.UTF8Encoding]::new($false))`）重建 feed；config 建議一律由 `config-init` 產生（不手改編碼）。 |
 | health 200 但其他都 401 | 正常：`/api/health` 免 token，其餘 `/api/*` 需 Bearer。 |
 | 看板顯示座標為「最後可信位置／推估」而非「目前位置」 | 這是**刻意**的文案鐵則（無真 fix 不宣稱目前位置）。非 bug。 |
 

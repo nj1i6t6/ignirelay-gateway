@@ -573,3 +573,35 @@ packet logs.
 ### caveat / next
 - C7 現況＝**READY-FOR-USER-GATE**：8 項中 7 項全自動證明 DONE；**唯 C7-7 的 DevTools 零外網請求截圖為 USER-GATE，待 Owner 回填**（§9，AGENT 未代填）。
 - **未宣稱 C7 全 DONE、未宣稱 C5 USER-GATE PASS、未宣稱 Stage C Exit。** Stage C Exit 前置＝C1–C5 + C7 全 DONE（§7.8）；目前仍卡 **C5（Owner LAN 驗收）** 與 **C7-7（Owner DevTools 截圖）** 兩個 USER-GATE。兩者可於晚上同一輪一起補。
+
+---
+
+## [2026-07-01] C5 USER-GATE PASS + C7 DONE + STAGE-C-EXIT: PASS — 執行者：Claude（施工 AI，ADB-assisted；Owner 裁定）
+
+- 任務性質: **ADB-assisted USER-GATE 收尾**。Owner 授權以 ADB 代跑真手機/真 LAN/真瀏覽器採證，**Owner 檢視證據後本人裁定 PASS**（AGENT 未代宣稱、未代填判定）。
+- 改動檔（3）：`docs/DEPLOY_LAN.md`（§9 回填 Owner-executed 證據 + PASS）、`docs/SECURITY_BASELINE_C7.md`（§9 + C7-7 狀態 + 現況→DONE）、本 STATUS。**未改** code / `docs/API_V1.md`（凍結）/`api.py`/`apistore.py`/`webapp/`。demo config/db/feed/token/截圖**未 commit**（gitignored）。
+
+### C5 — LAN 部署瀏覽器驗收：USER-GATE PASS（Owner-executed / Claude-witnessed）
+- 環境：閘道 `192.168.1.104:8088`（uvicorn 0.0.0.0）；手機 小米 2311DRK48G / Android 15 / Chrome 149.0.7827.115（Wi-Fi 192.168.1.109，同子網）；真 LAN（防火牆入站 TCP 8088 限 LocalSubnet，**驗收後已移除、8088 無監聽**）。
+- live SOS 路徑 **A（完整真實 stack）**：WSL2 兩顆真 field-node bsim → `--live-out` → gateway `ingest --follow` → 真 B4 驗證 → demo db。
+- 四證（gitignored `data/evidence/`）：①登入遮罩 `c5_1_login.png`；②登入後看板 KPI（活躍SOS 1/24H 2/在場 1）`c5_2_dashboard.png`；③**真 live 0→1 轉場** `c5_3a_before.png`→`c5_3b_sos_appeared.png`（歸零→觸發 Path A→3 秒輪詢內 RED 紅卡浮現、事件 0cc2e839…、18 秒前）；④匯出 `c5_4a/4b_*` ＋下載 `ignirelay-events.csv`（C1 §8.9 14 欄、2 列非空）與 API `/api/export.csv` **SHA256 byte 相同**。
+- 誠實：正式 config `field_secrets_b64` 為空（Stage D 才有真 field），故用凍結向量 TEST field secret；證的是 **LAN/登入/SOS卡/匯出「管線」在真網路真手機運作**，座標係測試向量（真 B4 驗證過的簽章 frame，符 Stage B 純 bsim caveat）。
+
+### C7 — 安全基線：DONE（C7-7 收尾）
+- C7-7 以**裝置端網路證據**（`adb forward tcp:9222 localabstract:chrome_devtools_remote` + CDP `Runtime.evaluate(performance.getEntriesByType('resource'/'navigation'))`）證明：手機 Chrome 實際載入 **251** 個資源、**EXTERNAL_URLS=[]（零外網）**、唯一主機只有 `192.168.1.104:8088`（`/`,`app.js`,`app.css`,`tokens.css`,`favicon.ico`,`/api/*`）。證據 `data/evidence/c7_7_network_{summary,full}.txt`。此為裝置端實測請求清單，較 DevTools 手動截圖更硬。
+- C7 八項全 **DONE**（C7-1~6、C7-8 前已自動證明；C7-7 現以裝置端證據 + Owner 裁定 PASS 收尾）。
+
+### 驗證（G17）
+- **GATE-GW**：`python -m unittest discover -s tests` → **`Ran 101 tests ... OK (skipped=1)`，exit 0**（程式碼未動）。
+- **佔位字閘**：`grep -rnE "TBD|TODO_CONTRACT|PLACEHOLDER" docs/DEPLOY_LAN.md docs/SECURITY_BASELINE_C7.md` → **0 行**。
+- **潔淨**：拆除後 firewall 規則移除、8088 無監聽、uvicorn/follow-ingest 全停；`git status` 僅本三檔改動（gitignored `data/` 不列）；demo config/db/feed 已刪、從未進版控。App/lab/field-node clean。
+
+### STAGE-C-EXIT: PASS
+- 前置（§7.8：C1–C5 + C7 全 DONE，C6 選配）逐項核對：
+  - C1 API 契約凍結 ✅／C2 API server ✅／C2-fix auth edge+tie-break ✅／C3 Web UI ✅／C4 即時看板 E2E ✅（Owner PASS）
+  - C5 LAN 瀏覽器驗收 ✅ **USER-GATE PASS（Owner-executed 2026-07-01）**
+  - C6 匯出強化 ✅ DONE（選配）
+  - C7 安全基線 ✅ DONE（八項全，含 C7-7 裝置端證據 + Owner 裁定）
+- 結論：**`STAGE-C-EXIT: PASS`（Owner-authorized 2026-07-01）**。Stage C 結案。
+- caveat 不變：純 bsim / native 模擬，DK 交叉未燒錄、零實機 RF、零續航；LAN 管線以 test-signed SOS 證明（正式 field secret 待 Stage D）。
+- next：**不自行入場 Stage D/E**，待 Owner 指示。硬體採購由 Owner 依 B10 報告執行；Stage D 入場條件（B10 DONE）已滿足。

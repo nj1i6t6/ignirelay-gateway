@@ -455,3 +455,35 @@ packet logs.
 ### caveat / next
 - C4 為 WSL2 單機 live（真 node bsim + 本機 uvicorn）；**跨機瀏覽器 ≤5 秒實看屬 C5 USER-GATE**（未宣稱）。
 - 下一棒＝**Owner/Codex 審查 C4**；通過後才放 C5/C6/C7。施工 AI **不自行開 C5/C7**，未宣稱 Stage C Exit。
+
+---
+
+## [2026-07-01] C5 — LAN 部署 + 瀏覽器驗收（USER-GATE）READY-FOR-USER-GATE — 執行者：Claude（施工 AI，Owner 授權 C5，C4 已簽核）
+
+- repo/commit: ignirelay-gateway doc `c2fd943`（`docs: add C5 LAN deployment user-gate guide`）／本 STATUS commit。
+- 前置: C1/C2/C2-fix/C3/C4 皆 DONE + Owner/Codex 簽核（C4 Owner PASS，latency 實測 128.1 ms）。
+- 任務性質: **僅 C5（USER-GATE 文件與證據表）**——未開 C6/C7、未宣稱 Stage C DONE / STAGE-C-EXIT。
+- **USER-GATE（G12）**：本項的「通過」只能由 **Owner 實機執行並回填 `docs/DEPLOY_LAN.md` §9 證據表**；AGENT **未代填、未宣稱 USER-GATE PASS**。目前狀態＝**READY-FOR-USER-GATE**。
+- 改動檔（1）：新增 `docs/DEPLOY_LAN.md`。**未改** `docs/API_V1.md`／`webapp/`／`api.py`／`apistore.py`／`db.py`／B1/B4/C4 wire·ingest。
+
+### 交付（對齊 §7 C5）
+- **`docs/DEPLOY_LAN.md`**：LAN 部署 + 瀏覽器驗收 runbook。§0 前置、§1 Windows 防火牆開 8088（`New-NetFirewallRule` Private profile + 移除指令）、§2 `config-init` 產 admin token（只印長度、實值讀 gitignored `gateway_config.json`）、§3 `field_secrets_b64` 佈建（未知 field＝`no_field` 不進看板）、§4 `uvicorn ... --host 0.0.0.0 --port 8088` + 本機 curl health/401/200 自測、§5 查 LAN IPv4（`Get-NetIPAddress`）+ 第二台裝置開 `http://<gateway-ip>:8088` 登入（token 存 localStorage `ig_admin_token`、401 自動清 token 重登）、§6 產 live SOS 兩路徑、§7 CSV/JSON 匯出（web `/api/export.*` 鈕 + CLI）、§8 troubleshooting（401／連不到／防火牆·bind·子網／port 占用／token 錯／`no_field`）、§9 Owner 回填證據表。
+- **live SOS 兩路徑**：**路徑 A**＝完整真實 stack（WSL2 bsim lab `--live-out` → gateway `ingest --follow`，即 C4 已證路徑，feed→API ≈130 ms）；**路徑 B**＝Windows-only 煙霧測試，用一筆**真簽章的 TEST corpus SOS frame**（走完整 B4 CRC/MAC/ttl/HLC 驗證，**非直接塞 DB 的假列**），以獨立 demo config（`IGNIRELAY_GATEWAY_CONFIG` 環境變數選定）隔離，**明確警語 TEST secret／座標不可用於正式部署**。
+- **§9 Owner 證據表**：環境記錄（閘道 IP/port、第二台裝置、路徑 A/B、時間、觀察延遲）+ 四張必附截圖（401 畫面／登入後看板／SOS 卡出現／匯出檔開啟）+ Owner 判定簽核欄。**AGENT 不得代填**。
+
+### 驗證（G17：原樣指令 + exit code + 輸出）
+- **V1 GATE-GW（Windows）**：`python -m unittest discover -s tests` → **`Ran 78 tests ... OK (skipped=1)`，exit 0**（僅新增 doc，測試數與 C4 一致、未退化）。
+- **V2 文件無禁用佔位字**：`grep -nE "TBD|TODO_CONTRACT|PLACEHOLDER" docs/DEPLOY_LAN.md` → **0 行**（clean）。
+- **V3 路徑 B 端到端實證（doc 內範例真的成立）**：以 doc 的 TEST corpus SOS frame + demo config（`field_secrets_b64` 填 doc §6-B 的 base64、`db_path=demo.sqlite`）：
+  - `cli --config <demo> ingest --input <frame>` → `security_check_status=ok`、`canonical_events=1`、exit 0。
+  - 該 event＝`event_type=SOS`、`priority=SOS_RED`、`safety_state=4`（trapped）、`lat_1e7=250339805`/`lng_1e7=1215654177`（TEST 向量座標）＝doc 承諾的「受困紅卡」。
+  - `IGNIRELAY_GATEWAY_CONFIG=<demo>` 載入 API（TestClient）：`GET /api/sos/active` **無 token→401**、**帶 demo token→200** 且 `active` 含該筆 SOS（`safety_label=trapped`）。證 doc §6-B「demo config→API 顯 SOS」為真、非假路徑。
+- **V4 範圍**：gateway `git status` 僅 `docs/DEPLOY_LAN.md`（新增）+ 本 STATUS；`docs/API_V1.md`/`webapp/`/`api.py`/`apistore.py`/`db.py` 不在 diff；App/lab/field-node clean。
+
+### deviations / 已知限制（皆無需 BLOCKED）
+- **D-1 路徑 B 用 TEST corpus**：為讓 Owner 不需 WSL2/bsim 也能驗 LAN/瀏覽器/登入/SOS 卡/匯出流程，提供路徑 B。其 frame 是**真簽章、走真 B4 驗證**（非假列），但 field secret 與座標為 **TEST-ONLY**、以獨立 demo config 隔離、doc 內強警語不可入正式部署——不違「正式路徑零假座標」紅線。正式驗收建議走路徑 A（完整真實 stack）。
+- **D-2 uvicorn 選 config**：`api:app` 以 `IGNIRELAY_GATEWAY_CONFIG` 環境變數選 config（config 內含 `db_path`），故 demo 隔離不碰正式 `gateway_config.json`。此為既有機制、非本刀新增。
+
+### caveat / next
+- C5 現況＝**READY-FOR-USER-GATE**；實機跨機瀏覽器驗收與 §9 四項證據**由 Owner 回填**方滿足 DoD。
+- 下一棒＝**Owner 執行 C5 LAN 驗收並回填證據表**。施工 AI **不自行開 C6/C7**、**未宣稱 C5 USER-GATE PASS、未宣稱 Stage C Exit**（Stage C Exit 另需 C1–C5、C7 全 DONE，§7.8）。

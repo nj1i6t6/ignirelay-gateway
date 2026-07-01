@@ -361,6 +361,147 @@ class ExportTests(_Base):
         self.assertTrue(all(e["event_type"] == "SOS" for e in body["events"]))
 
 
+# ── C6 export regression matrix (API_V1.md §8.8 / §8.9 / §6) ──────────────────
+# The C1 export contract (since_ms/type/priority filters, ignored limit/offset,
+# fixed CSV header, ASC ordering, 400/401/405) was implemented in C2; these lock
+# it against regression. node_id/field_id are intentionally NOT export filters in
+# v1 (field_id is reserved for Stage E, §9) — see test_unknown_filter_ignored.
+_FROZEN_CSV_HEADER = (
+    "event_id,event_type,priority,first_seen_ms,last_seen_ms,source_node,"
+    "last_hop,anon8,safety_state,safety_label,lat_1e7,lng_1e7,acc_m,payload_json"
+)
+# Exact key set the §8.2 event object exposes — an allowlist, so no secret
+# (admin_token / field secret) can ever ride an export.
+_EVENT_KEYS = {
+    "event_id", "event_type", "priority", "first_seen_ms", "last_seen_ms",
+    "source_node", "last_hop", "anon8", "safety_state", "safety_label",
+    "lat_1e7", "lng_1e7", "acc_m", "payload",
+}
+
+
+class ExportFilterMatrixTests(_Base):
+    def _csv_rows(self, url):
+        r = self.client.get(url, headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        lines = r.text.splitlines()
+        self.assertEqual(lines[0], _FROZEN_CSV_HEADER)  # header stable
+        return lines[1:]
+
+    def _json_events(self, url):
+        r = self.client.get(url, headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        return r.json()
+
+    # — auth required (both formats) —
+    def test_export_requires_token(self):
+        for path in ("/api/export.csv", "/api/export.json"):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 401, path)
+            self.assertEqual(r.json(), {"error": "unauthorized"}, path)
+
+    # — CSV header is exactly the frozen §8.8 string —
+    def test_csv_header_is_frozen(self):
+        self.assertEqual(",".join(apistore.CSV_COLUMNS), _FROZEN_CSV_HEADER)
+        rows = self._csv_rows("/api/export.csv")
+        self.assertEqual(len(rows), 8)
+
+    # — same filter yields the SAME set in CSV and JSON (parity) —
+    def test_csv_json_parity_per_filter(self):
+        for q in ("", "?type=SOS", "?priority=SOS_YELLOW",
+                  "?type=SOS&priority=SOS_YELLOW"):
+            csv_rows = self._csv_rows("/api/export.csv" + q)
+            body = self._json_events("/api/export.json" + q)
+            self.assertEqual(len(csv_rows), body["total"], q)
+            self.assertEqual(len(csv_rows), len(body["events"]), q)
+            csv_ids = {row.split(",", 1)[0] for row in csv_rows}
+            json_ids = {e["event_id"] for e in body["events"]}
+            self.assertEqual(csv_ids, json_ids, q)
+
+    # — filters actually narrow the set consistently —
+    def test_filter_counts(self):
+        self.assertEqual(self._json_events("/api/export.json")["total"], 8)
+        self.assertEqual(
+            self._json_events("/api/export.json?type=SOS")["total"], 4)
+        self.assertEqual(
+            self._json_events(
+                "/api/export.json?priority=SOS_YELLOW")["total"], 2)
+        self.assertEqual(
+            self._json_events(
+                "/api/export.json?type=SOS&priority=SOS_RED")["total"], 1)
+
+    # — empty result is deterministic in both formats —
+    def test_empty_result_deterministic(self):
+        # SOS is never NORMAL priority → empty filtered set.
+        q = "?type=SOS&priority=NORMAL"
+        self.assertEqual(self._csv_rows("/api/export.csv" + q), [])  # header only
+        body = self._json_events("/api/export.json" + q)
+        self.assertEqual(body["total"], 0)
+        self.assertEqual(body["events"], [])
+        self.assertIsInstance(body["exported_ms"], int)
+
+    # — limit/offset are ignored by export (§8.8/§8.9) —
+    def test_limit_offset_ignored(self):
+        body = self._json_events("/api/export.json?limit=1&offset=5")
+        self.assertEqual(body["total"], 8)
+        self.assertEqual(len(body["events"]), 8)
+        # a malformed limit/offset must NOT 400 on export (they are ignored)
+        self.assertEqual(
+            self.client.get("/api/export.json?limit=abc&offset=-9",
+                            headers=AUTH).status_code, 200)
+
+    # — ordering is chronological ASC (§8.8/§8.9) —
+    def test_ordering_ascending(self):
+        seen = [e["first_seen_ms"]
+                for e in self._json_events("/api/export.json")["events"]]
+        self.assertEqual(seen, sorted(seen))
+
+    # — since_ms filters both formats identically —
+    def test_since_ms_filters(self):
+        now = self.client.get("/api/health").json()["now_ms"]
+        # everything is in the past → future watermark yields empty
+        self.assertEqual(
+            self._json_events(f"/api/export.json?since_ms={now + 10_000}")
+            ["total"], 0)
+        self.assertEqual(self._csv_rows(f"/api/export.csv?since_ms={now+10_000}"),
+                         [])
+        # since_ms=0 keeps the whole set
+        self.assertEqual(
+            self._json_events("/api/export.json?since_ms=0")["total"], 8)
+
+    # — malformed params return 400 bad_request on BOTH endpoints —
+    def test_malformed_params_400(self):
+        bad = ["?type=BOGUS", "?priority=NOPE", "?since_ms=abc",
+               "?since_ms=-1"]
+        for base in ("/api/export.csv", "/api/export.json"):
+            for q in bad:
+                r = self.client.get(base + q, headers=AUTH)
+                self.assertEqual(r.status_code, 400, base + q)
+                body = r.json()
+                # §5 envelope: error code fixed, detail names the bad param
+                self.assertEqual(body["error"], "bad_request", base + q)
+                self.assertIn("detail", body, base + q)
+
+    # — no secret / unexpected fields ever leave via export —
+    def test_no_secret_fields_exported(self):
+        r = self.client.get("/api/export.json", headers=AUTH)
+        self.assertNotIn(TOKEN, r.text)
+        self.assertNotIn("secret", r.text.lower())
+        for e in r.json()["events"]:
+            self.assertEqual(set(e.keys()), _EVENT_KEYS)
+        # CSV column set is a fixed allowlist too
+        self.assertEqual(set(apistore.CSV_COLUMNS),
+                         (_EVENT_KEYS - {"payload"}) | {"payload_json"})
+
+    # — an unknown filter param (e.g. Stage-E field_id) is silently ignored,
+    #   NOT treated as a filter and NOT an error (§9 forward-compat) —
+    def test_unknown_filter_ignored(self):
+        base = self._json_events("/api/export.json?type=SOS")["total"]
+        for q in ("&field_id=deadbeef", "&node_id=node-1", "&foo=bar"):
+            self.assertEqual(
+                self._json_events("/api/export.json?type=SOS" + q)["total"],
+                base, q)
+
+
 # ── routing + static (API_V1.md §2 / §3.7 / §5) ──────────────────────────────
 class RoutingStaticTests(_Base):
     def test_unknown_api_path_404(self):

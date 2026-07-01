@@ -240,6 +240,14 @@ feed→API 延遲約 130 ms（門檻 5000 ms）。
 python -m ignirelay_gateway.cli export --json exports\events.json --csv exports\events.csv
 ```
 
+### 匯出篩選範圍（C6，對齊凍結契約 API_V1.md §8.8/§8.9/§6）
+
+- 支援的篩選參數：**`since_ms`（增量浮水印）／`type`（事件型別）／`priority`（優先級）**，語意與 `/api/events` 一致；可組合（AND）。範例：`/api/export.csv?type=SOS&priority=SOS_RED`。
+- **`limit`/`offset` 對匯出無效**——匯出一律回傳「當前篩選的完整集合」（分頁只作用於 `/api/events`）。
+- 排序：`first_seen_ms ASC, event_id ASC`（時序、便於歸檔），CSV 與 JSON 一致。
+- CSV 首列為固定表頭（14 欄，epoch-ms 時間）；欄位為白名單，**不含任何 token／field secret**。
+- **不在 v1 範圍**：`node_id` 非匯出篩選；`field_id` 為 **Stage E 雲端多場域保留參數**（§9），v1 對未知參數靜默忽略、不報錯、不當篩選。**PDF 匯出明確延後（future，不在 v1）**。
+
 ---
 
 ## 8. Troubleshooting

@@ -616,3 +616,15 @@ packet logs.
 - 驗證: 佔位字閘 `TBD|TODO_CONTRACT|PLACEHOLDER` → 0 hits；`git status` 僅 1 新檔；GATE-GW 未重跑（docs-only、零 code 變更，C 階段測試面不受影響）。
 - 審查重點（§14）: ①gateway-sync 為獨立端點（OD-2：LoRa 不攜 Ed25519，閘道無原信封可傳）②join 需 join_mac 證明（新 HKDF info `ignirelay/cloud-join/v1`，零 wire 變更）③roster-staff vs console-staff 拆分④duplicate＝first-accepted-wins⑤ecare_api_key 僅 app-bundle 全值下行。
 - next: 等 Owner/Codex 審查簽核；簽核後 Owner 記 `E1 contract sign-off` → 附錄 B 凍結 → 才開 E3。
+
+---
+
+## [2026-07-09] E1 contract sign-off（Owner/Codex 審查通過；Owner 授權施工 AI 代記）
+
+E1 contract sign-off: 2026-07-09
+
+- 簽核者: Owner（simon），2026-07-09 檢視 Codex 獨立審查結論後裁定「原則通過」，授權施工 AI 代記（關閉本 STATUS 2026-07-09 E1 條目之 sign-off 待辦）。完整簽核條目（審查基礎＋4 項 deviations 裁定全文）記於 App repo STATUS.md 同日條目。
+- 效力: `docs/specs/cloud_api_v1.md`（rev `cloud-api-v1-1`，@ `162ade7`）自本 commit 起入 MASTER 附錄 B 凍結集（G6：改動須 Owner 核准 → rev bump）。App repo 三檔（map_calibration_v1.md＋vectors＋generator）同步凍結，見 App STATUS。
+- 附帶條件（E5 硬性 DoD，屆時驗）: gateway-sync 實作**只同步本地 B4 驗證通過（security_check_status=ok）的 records**；未驗證 record 不得同步；測試必須覆蓋兩者。
+- 範圍紀律: 本 commit STATUS-only（append-only）；不開 E2/E3、不宣稱 Stage E DONE。
+- next: E3 待 Owner 指示開工。

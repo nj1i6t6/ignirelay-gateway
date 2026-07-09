@@ -650,3 +650,13 @@ E1 contract sign-off: 2026-07-09
   - 凍結面 `git diff` 空：`ignirelay_gateway/`／`webapp/`／`docs/API_V1.md`／`docs/specs/cloud_api_v1.md`／`requirements.txt`／`tests/` → 全未動；working tree 僅 `.gitignore`（M）＋`deploy/`＋`docs/DEPLOY_CLOUD.md`（新增）。
   - GATE-GW 未重跑（零 code 變更、C 階段測試面不受影響）。
 - next: 等 **Owner 在真 VPS 實跑 §10 八項並回填裁定**（USER-GATE）。E2 PASS≠Stage E DONE。**下一步依 Owner 指示才開 E3**（雲端伺服器實作，前置 E1＋C2 已具備）。
+
+---
+
+## [2026-07-09] E2 審查結果 — AI 交付物 ACCEPTED（仍 READY-FOR-USER-GATE，非 PASS）— Owner/Codex 裁定
+
+- 裁定: Owner 審 E2 交付物**通過**，接受 **E2 READY-FOR-USER-GATE**。**E2 尚未 USER-GATE PASS**——VPS/DNS/TLS/systemd/backup-restore 尚未由 Owner 在真機實跑回填 §10；正式部署可延後到 E/EC 穩定後再做。
+- 審核佐證（Owner/Codex）: 只動 gateway repo；只新增 `docs/DEPLOY_CLOUD.md`／`deploy/`／`.gitignore`／`STATUS.md`；未改 Python code／webapp／`API_V1.md`／`cloud_api_v1.md`／tests／requirements；bash 腳本語法 OK（Codex 本機預設 `bash` 指到壞掉 WSL 故首次失敗，改 Git Bash 後 `bash -n deploy/*.sh` OK——非交付物問題）；`cloud_config.json.example` 合法 JSON；無疑似真 secret 長字串；腳本有 exec bit；文件明講 E3 才是 cloud server、E2 只做部署基礎；未代填 USER-GATE、未宣稱 PASS。
+- 效力: E2 AI 交付物凍結為 READY 狀態；**Owner 授權開 E3**（雲端伺服器實作）。E2 §10 八項證據待 Owner 日後真 VPS 回填才轉 PASS。
+- repo 同步備註: gateway `main` 本地 ahead 5、App `main` ahead 4，尚未 push 到 GitHub（不影響施工；日後同步再處理）。
+- next: **開 E3**——只做 E3，不執行 VPS 部署、不填 E2 PASS、不開 E4/E5/E6/E7/EC；嚴守 `cloud_api_v1.md`，不改 frozen contracts，不改 C1 API 語意。

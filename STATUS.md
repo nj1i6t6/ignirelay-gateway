@@ -685,3 +685,25 @@ E1 contract sign-off: 2026-07-09
   3. **source_node（envelope 來源）**＝`last_relay_id` 或 `author-<pubkey[:8]>` 短標（server-side 顯示用；envelope 本就公開帶 author_pubkey，wire 零新增鏈結）。
   4. 未實作 map/calibration/app-bundle/gateway-sync 端點（屬 E5/E6/E7，MASTER §E3 列舉外）。gateway_sync_token 仍於 field-add 佈建（存 digest，供 E5）。
 - next: 等 Owner/Codex 審 E3。之後依 Owner 指示才開後續（E4 App 整合／E5 gateway-sync／E6 後台／E7 地圖）。E2 §10 VPS USER-GATE 仍待 Owner 真機回填（與 E3 無關）。
+
+---
+
+## [2026-07-09] E3-follow-up — 直上雲 SOS 進 sos/active ＋ app-bundle 端點 DONE — 執行者：Claude（施工 AI，Owner/Codex 審 E3 後要求「先補一刀才放 E4」）
+
+- 背景: Codex 審 E3「本體很強、GATE 真綠、scope 乾淨」，但**尚未放行 E4**，指出兩個會卡後續的點，要求只做 **E3-follow-up**（不開 E4/E5/E6/E7/EC、不改 frozen `cloud_api_v1.md`、不宣稱 Stage E DONE）。
+- repo\commit: ignirelay-gateway `4a8afea`（`[E3-follow-up] direct-envelope SOS -> sos/active via roster anon8; app-bundle endpoint`）＋本 STATUS commit。**scope 極窄**：只改 `ignirelay_gateway/cloud.py`＋`cloudstore.py`＋`README.md`（一段）＋測試（`tests/_cloudhelp.py`、`tests/test_cloud_ingest.py`、新 `tests/test_cloud_app_bundle.py`）。**未改** `api.py`／`apistore.py`／`db.py`／`config.py`／`cli.py`／`requirements.txt`／`docs/`／`webapp/`／`cloud_api_v1.md`／`API_V1.md`／`wire.py`。App／lab／field-node 未碰。
+- **修 1 — 直接 envelope 的 SOS 現在會出現在 `/api/v1/fields/{fid}/sos/active`**（解掉 E3 deviation #1，非重做）:
+  - 根因: `apistore.sos_active` 依 C1 §8.4 以 `anon8` 分組（`WHERE anon8 IS NOT NULL`）；EventEnvelope v3 的 SOS（`StatusUpdateData`）payload 不帶 anon8 → 舊版存 NULL → 永不進看板。
+  - 修法（**不從 author key 推 anon8**，遵 Codex 指示與隱私紅線）: `cloudstore.store_envelope` 於 storage 前，若 `canonical.anon8 is None`，以 **roster** `(field_id, author_pubkey)` 反查 join 時**成員自報、且經 `join_mac` 證明** anon8↔pubkey↔field 綁定的 anon8 回填。這是「成員自報值」非「由簽章身分計算」——隱私解耦（anon8 不得由簽章身分*推導*）維持不變。payload 自帶 anon8（PRESENCE/CHECKPOINT）永不覆寫；**未 join 的 author 仍存 NULL**（保留審計、不進 active）。
+  - `apistore.sos_active` **零改**（修在 storage 上游，更乾淨）。
+  - 測試（`test_cloud_ingest.py`，真 ASGI round-trip）: ①成員 join（自報 anon8、join_mac 證明）→ 用**同一把 Ed25519 key** 簽 SOS envelope → ingest → owner 讀 `/sos/active` **看得到該 SOS 且 anon8==roster 值、safety_state==4**；②未 join 的 author 上傳 SOS → 存 NULL、`/sos/active` 空、但 `/events?type=SOS` 仍見該筆且 `anon8` 為 null（相容選擇，明記）。
+- **修 2 — 實作 `GET /api/v1/fields/{fid}/app-bundle`（§10.4，E4 前置的成員下行接口）**:
+  - Auth: `Authorization: Bearer <member_token>` of that field；缺/錯/輪換掉/他 field 的 token 一律 **401**（無跨 field oracle、不洩 field 存在）；`archived` field → **403 field_closed**（§4 狀態矩陣：archived 切斷 member token）。
+  - 回應（§10.4 逐欄）: `field{field_id_hex,name,status}`／`role`（roster 現行 member|staff）／`policy{peer_visibility}`／`map:null`／`calibration:null`（E7 才有，先給 spec 的 null）／`admin_broadcasts`（本 field 仍在自身 envelope TTL 內、最新 ≤50 筆 ADMIN_BROADCAST，以**原始 envelope bytes b64**、`first_seen_ms ASC`；App 走自身 decode+dispatcher 驗證）／`ecare{base_url:null,api_key:null}`（EC-* 才有）／`min_poll_interval_s:60`／`now_ms`。
+  - `bundle_ip` per-IP 限流（§11，預設 12/min）。**ETag** over 穩定內容（排除 now_ms）→ `If-None-Match` 命中回 **304**，60 秒輪詢便宜（§10.4 ETag 語意）。
+  - `created`/`active`/`closed` 皆 200（`closed` 的 bundle 帶 `field.status:"closed"`，App 顯示「場域已結束」）。
+  - 測試（新 `test_cloud_app_bundle.py`，10 案）: no-token 401／wrong-token 401／valid member_token 200（驗 role/policy/null map·calibration/ecare/min_poll_interval_s=60/ETag 存在）／**wrong-field 401**（field2 的 token 用在 field1→401，用在自己→200）／rotated-away token 401（re-join 輪換舊 token 失效）／staff 角色反映／closed 帶 status／archived 403 field_closed／admin_broadcast 列為原始 envelope bytes／ETag 304。
+- **GATE-GW**: `python -m unittest discover -s tests` → **Ran 167 tests, OK (skipped=1)**（E3 的 155 → +12：SOS backfill 2＋app-bundle 10）。skipped=1＝LAN live-pipeline bsim（Windows 無 bsim，C4 既有）。
+- frozen/scope 檢查: `git status` 只列上述檔；`docs/specs/cloud_api_v1.md`／`docs/API_V1.md`／`ignirelay_gateway/wire.py`／`webapp/` diff **空**（未動 frozen contract 與 C1 語意）；App repo clean；`d0-hw-retarget` 未碰；**未開 E4/E5/E6/E7/EC**（gateway-sync 仍留 E5、map/calibration 仍留 E7 以 null 佔位）。
+- 誠實點: ①修 1 讓「有網手機直上雲 → 場域主看到 SOS」成立（此為 Stage E 核心產品定義），且 anon8 來源合法（join 自報＋join_mac 證明，非簽章推導）——原 E3 deviation #1 **RESOLVED**；未 join 者 SOS 仍存 NULL 不進 active（相容、明記）。②app-bundle 的 map/calibration/ecare 目前恆 null（E7/EC 才有內容），係 spec 允許的 unset 值，非缺漏。③測試以 FastAPI TestClient（真 ASGI stack：routing/auth/限流/DB）覆蓋，與 HTTP 等效，同 E3 其餘端點驗證方式。
+- next: 回報 Codex，等其確認可放 E4。E4/E5/E6/E7/EC 未開；E2 §10 VPS USER-GATE 仍待 Owner 真機回填。

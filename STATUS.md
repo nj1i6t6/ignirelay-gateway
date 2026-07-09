@@ -628,3 +628,25 @@ E1 contract sign-off: 2026-07-09
 - 附帶條件（E5 硬性 DoD，屆時驗）: gateway-sync 實作**只同步本地 B4 驗證通過（security_check_status=ok）的 records**；未驗證 record 不得同步；測試必須覆蓋兩者。
 - 範圍紀律: 本 commit STATUS-only（append-only）；不開 E2/E3、不宣稱 Stage E DONE。
 - next: E3 待 Owner 指示開工。
+
+---
+
+## [2026-07-09] E2 — 雲端 VPS/網域/TLS 佈建（文件＋腳本）READY-FOR-USER-GATE — 執行者：Claude（施工 AI，Owner 明示授權；E1 已 sign-off，先開 E2 不開 E3）
+
+- repo\commit: ignirelay-gateway `3f3e448`（`[E2] cloud VPS / domain / TLS deploy docs + scripts`）＋本 STATUS commit。**純 docs＋scripts、零 Python/app code 變更、零契約變更**。
+- 任務性質: **僅 E2（佈建文件＋可重跑腳本）**——雲端伺服器本體（多場域 schema／登入／ingest 端點）屬 **E3，未實作**。佈建執行（VPS／DNS／TLS／systemd／備份還原）＝**Owner USER-GATE（G12）**；**未代跑、未代填、未宣稱 E2 PASS / Stage E DONE**。DoD-D2（Owner 全項回填）＝PENDING。E3–E7 未開；`d0-hw-retarget` 未碰。
+- 交付（全新增，gateway repo）:
+  1. `docs/DEPLOY_CLOUD.md`＝MASTER §E2 全小節 runbook：§0 今日（LAN 形態，`/api/health`）vs E3 之後（雲端形態，`/api/v1/health`）；§2 DNS A 記錄；§4 一鍵佈建序（00→50）；§5 TLS 憑證鏈＋自動續期驗證；§6 nginx+certbot 替代方案；§7 每日備份＋還原演練（`restore.sh --drill`）；§8 換鑰程序（field secret 今日可行＝改 config+restart；staff-token/owner 密碼/gateway_sync_token 明標需 **E3 CLI**、不偽稱已存在）；§9 troubleshooting；§10 **Owner USER-GATE 證據表（AGENT 不代填）**＝8 項（HTTPS health 200／HTTP→HTTPS 轉址／真 LE 憑證鏈非自簽／systemd 非 root active／ufw 僅 22/80/443／app 只綁 loopback／備份檔存在／還原演練 DRILL PASS）。
+  2. `deploy/` idempotent bash：`_lib.sh`（env 載入＋`render_tmpl`）／`00_prereqs`（套件＋非 root 服務使用者＋目錄）／`10_firewall`（ufw 僅 22/80/443，**8088 永不對外**並自我檢查）／`20_app`（venv＋附錄 F 白名單依賴＋`config-init` 產 0600 config）／`30_proxy`（Caddy 官方 repo 安裝＋自動 LE＋自動續期＋X-Forwarded-For）／`40_service`（systemd `User=` 非 root＋`ProtectSystem=strict`/`NoNewPrivileges`/`ReadWritePaths` 僅狀態目錄＋loopback uvicorn）／`50_backup_install`（每日 timer）／`backup_now`（SQLite 線上 `.backup`＋`PRAGMA integrity_check`＋gzip＋清舊）／`restore`（`--drill` 演練不動正式 DB／`--to-prod` 真還原前先另存＋驗證）／`verify`（唯讀證據收集、**不做判定**）。
+  3. `deploy/` 樣板＋範本：`deploy.env.example`／`cloud_config.json.example`（完整鍵集含 cloud_api_v1 §11 rate-limit 鍵＋§7 `pbkdf2_iterations=600000`；今日 LAN loader 忽略未知鍵、E3 讀取，前向相容；`field_secrets_b64=[]`、`admin_token=""` 無 secret）／`Caddyfile.example`／`nginx-ignirelay.conf.example`／systemd unit＋backup service/timer `.tmpl`。
+  4. `deploy/.gitattributes`＝對 VPS 產物（shell/systemd/Caddy）強制 `eol=lf`（避免 Windows autocrlf 把 shebang/config 寫成 CRLF）。`.gitignore`＝忽略真 `deploy/deploy.env` 與 `cloud_config.json`（repo 只留 `*.example`，G14／§12.3）。腳本以 `git update-index --chmod=+x` 標記 100755。
+- 紅線遵守（MASTER §E2）: ①非自簽——真 Let's Encrypt 經反向代理；②服務非 root——systemd `User=<非 root>`；③repo 無真密鑰/網域 token——secret 在機器上 `config-init` 生成、0600、位於 repo 外，repo 只放 `.example`。C1/E1 契約未動；零 Python code 變更；E3–E7 未開。
+- 驗證（G1 證據，2026-07-09 實測，本 repo）:
+  - `bash -n` 全 10 支腳本 → 全 OK（過程修 `_lib.sh` 兩個 `${VAR:?...}`/註解內單引號撇號導致的 quote 解析錯，改字後通過）。
+  - env 載入＋`render_tmpl` 煙霧：Caddyfile／systemd unit／backup unit+timer 渲染後**無殘留 `${IGNI_*}` token**（Git-Bash 本機 `envsubst` 實跑；`/opt` 路徑被 MSYS 轉譯屬本機假象，Linux VPS 不受影響）。
+  - `cloud_config.json.example` `python -m json.tool` 通過；`field_secrets_b64=[]`、`admin_token=""`。
+  - 佔位字閘 `TBD|TODO_CONTRACT|PLACEHOLDER` over `docs/DEPLOY_CLOUD.md`＋`deploy/` → **0 hits**（過程移除 nginx 範例註解內 `@PLACEHOLDER@` 字樣，改為 `@DOMAIN@/@BIND@` sentinel）。
+  - secret 掃描：`deploy/`＋`DEPLOY_CLOUD.md` 無 40+ 字 base64/hex 串。
+  - 凍結面 `git diff` 空：`ignirelay_gateway/`／`webapp/`／`docs/API_V1.md`／`docs/specs/cloud_api_v1.md`／`requirements.txt`／`tests/` → 全未動；working tree 僅 `.gitignore`（M）＋`deploy/`＋`docs/DEPLOY_CLOUD.md`（新增）。
+  - GATE-GW 未重跑（零 code 變更、C 階段測試面不受影響）。
+- next: 等 **Owner 在真 VPS 實跑 §10 八項並回填裁定**（USER-GATE）。E2 PASS≠Stage E DONE。**下一步依 Owner 指示才開 E3**（雲端伺服器實作，前置 E1＋C2 已具備）。

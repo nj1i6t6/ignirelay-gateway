@@ -11,6 +11,7 @@ dispatcher + B2 reference use, not a re-implementation (§8.1 / §12.5).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import time
@@ -120,6 +121,35 @@ def _require_field_role(request: Request, conn, fid: str,
     if field["status"] == "archived" and role != "owner":
         raise ApiError(403, "forbidden")   # §4: archived is owner-only
     return user, role, field
+
+
+def _bearer_token(request: Request) -> Optional[str]:
+    h = request.headers.get("authorization", "")
+    if h.startswith("Bearer "):
+        return h[7:].strip() or None
+    return None
+
+
+def _require_member(request: Request, conn, fid: str) -> tuple[dict, dict]:
+    """§10.4 app-bundle auth: a `member_token` Bearer of exactly {fid}. Returns
+    (roster_row, field_row). Missing/invalid/rotated-away token → 401 (the App
+    re-joins via §6.1); a token for another field does not match this field's
+    roster → 401 (no cross-field oracle); `archived` field → 403 field_closed
+    (the §4 status matrix: member tokens are cut off at archived)."""
+    if not _FID_RE.match(fid):
+        raise ApiError(401, "unauthorized")
+    token = _bearer_token(request)
+    if token is None:
+        raise ApiError(401, "unauthorized")
+    field = cloudstore.get_field(conn, fid)
+    if field is None:
+        raise ApiError(401, "unauthorized")   # don't leak field existence
+    row = cloudstore.roster_by_member_token(conn, fid, token)
+    if row is None:
+        raise ApiError(401, "unauthorized")
+    if field["status"] == "archived":
+        raise ApiError(403, "field_closed")
+    return row, field
 
 
 def _rate(request: Request, bucket: str, key: str) -> None:
@@ -489,6 +519,41 @@ def _register_routes(app: FastAPI) -> None:
         finally:
             conn.close()
         return {"staff_invite_token": plain, "rotated_ms": now}
+
+    # ── app-bundle downlink (member_token; §10.4) ────────────────────────────
+    @app.get("/api/v1/fields/{fid}/app-bundle")
+    async def app_bundle(fid: str, request: Request):  # noqa: ANN202
+        _rate(request, "bundle_ip", _client_ip(request))
+        now = _now_ms()
+        conn = _open_db(request)
+        try:
+            row, field = _require_member(request, conn, fid)
+            broadcasts = cloudstore.admin_broadcasts(conn, fid, now)
+        finally:
+            conn.close()
+        body = {
+            "field": {"field_id_hex": fid, "name": field["name"],
+                      "status": field["status"]},
+            "role": row["role"],
+            "policy": {"peer_visibility": field["peer_visibility"]},
+            # map/calibration land in E7; E3 delivers them as the spec's `null`.
+            "map": None,
+            "calibration": None,
+            "admin_broadcasts": broadcasts,
+            # ecare config lands in EC-*; nullable ⇒ the App hides AI-chat (EC-1).
+            "ecare": {"base_url": None, "api_key": None},
+            "min_poll_interval_s": 60,
+            "now_ms": now,
+        }
+        # ETag over the STABLE content (exclude the server clock) so 60 s polling
+        # can 304 when nothing changed (§10.4 ETag semantics).
+        stable = {k: v for k, v in body.items() if k != "now_ms"}
+        etag = '"' + hashlib.sha256(
+            json.dumps(stable, sort_keys=True, separators=(",", ":"))
+            .encode("utf-8")).hexdigest() + '"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag})
+        return IgniJSONResponse(body, headers={"ETag": etag})
 
     # ── static webapp (no token; last) ───────────────────────────────────────
     @app.get("/")

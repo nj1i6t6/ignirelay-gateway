@@ -82,6 +82,10 @@ uvicorn ignirelay_gateway.api:app --host 127.0.0.1 --port 8088
   it is NOT a second implementation.
 - Owner/staff use session-cookie login; members join with a `join_mac` proof and
   receive a `member_token`. Read twins are the C1 endpoints scoped per field.
+- Members poll `GET /api/v1/fields/{fid}/app-bundle` (Bearer `member_token`) for
+  their downlink — field status/role/policy, admin broadcasts, poll floor. A
+  direct-envelope SOS gets its `anon8` from the roster (join-declared, `join_mac`
+  proven — never author-key derived) so it surfaces on the owner SOS board.
 - Contract: [`docs/specs/cloud_api_v1.md`](docs/specs/cloud_api_v1.md).
   Deployment (VPS/TLS/systemd): [`docs/DEPLOY_CLOUD.md`](docs/DEPLOY_CLOUD.md).
 

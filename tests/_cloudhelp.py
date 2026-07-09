@@ -73,6 +73,43 @@ def sess(sid: str) -> dict:
     return {SESSION_COOKIE: sid}
 
 
+def provision_field(cfg: GatewayConfig, name: str = "Field 2",
+                    active: bool = True):
+    """Add a SECOND field (fresh random secret) to a live cloud app's config +
+    DB. Mutates cfg.field_secrets_b64 in place (the app holds the same object).
+    Returns (field_id_hex, secret)."""
+    secret = secrets.token_bytes(32)
+    fid = keys.derive_field_id(secret).hex()
+    cfg.field_secrets_b64.append(base64.b64encode(secret).decode())
+    conn = db.connect(Path(cfg.db_path))
+    cloudstore.add_field(conn, fid, name, now_ms())
+    if active:
+        cloudstore.set_field_status(conn, fid, "active", now_ms())
+    conn.close()
+    return fid, secret
+
+
+def join_member(client, fid: str, secret: bytes, *,
+                priv: Ed25519PrivateKey | None = None,
+                anon16: bytes | None = None, staff_token: str | None = None):
+    """Join a member with a real join_mac. Returns
+    (priv, pubkey, anon8_hex, member_token). The SOS/app-bundle tests sign
+    envelopes with the returned `priv` so the author_key matches the roster row."""
+    priv = priv or Ed25519PrivateKey.generate()
+    pub = priv.public_key().public_bytes_raw()
+    anon16 = anon16 or secrets.token_bytes(16)
+    anon8 = anon16[:8]
+    ts = now_ms()
+    mac = cloud.join_mac(secret, fid, anon8, pub, ts)
+    body = {"anon8": anon8.hex(), "author_pubkey": pub.hex(), "ts_ms": ts,
+            "join_mac": mac.hex()}
+    if staff_token is not None:
+        body["staff_invite_token"] = staff_token
+    r = client.post(f"/api/v1/fields/{fid}/join", json=body)
+    assert r.status_code == 200, r.text
+    return priv, pub, anon8.hex(), r.json()["member_token"]
+
+
 # ── fresh signed envelopes (current HLC, so they pass the ±48h window) ────────
 def make_envelope(secret: bytes, *, event_type: int, priority: int,
                   payload: bytes, created_ms: int | None = None,
@@ -118,6 +155,10 @@ def sos_payload(safety_state: int = 4) -> bytes:
                                     accuracy_m=12)
     return envelope.StatusUpdateData(safety_state=safety_state,
                                      location=loc).encode()
+
+
+def admin_payload(message: str = "shelter open at hall B", scope: int = 0) -> bytes:
+    return envelope.AdminBroadcastData(scope=scope, message=message).encode()
 
 
 def presence_payload(anon16: bytes | None = None) -> bytes:

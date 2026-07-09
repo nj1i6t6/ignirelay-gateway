@@ -67,6 +67,39 @@ class CloudIngestTests(unittest.TestCase):
                                cookies=H.sess(sid)).json()["presence"]
         self.assertEqual(rows[0]["anon8"], anon[:8].hex())
 
+    # ── roster anon8 backfill → SOS reaches /sos/active (E3-follow-up) ────────
+    def test_joined_member_sos_reaches_sos_active(self) -> None:
+        # a member joins (declares anon8, proves anon8↔pubkey via join_mac), then
+        # uploads a direct SOS EventEnvelope v3 signed by the SAME key.
+        priv, _pub, anon8_hex, _mt = H.join_member(self.client, self.fid,
+                                                   self.secret)
+        raw = H.make_envelope(self.secret, event_type=1, priority=1,
+                              payload=H.sos_payload(safety_state=4), priv=priv)
+        self.assertEqual(self._ingest(raw).json()["accepted"], 1)
+        H.add_owner(self.cfg, "o", self.fid)
+        sid = H.login(self.client, "o")
+        active = self.client.get(f"/api/v1/fields/{self.fid}/sos/active",
+                                 cookies=H.sess(sid)).json()["active"]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["anon8"], anon8_hex)   # roster-declared, NOT
+        self.assertEqual(active[0]["safety_state"], 4)    # author-key-derived
+
+    def test_unjoined_author_sos_stored_null_and_not_active(self) -> None:
+        # author never joined → no roster anon8 → stored with anon8 NULL (kept for
+        # audit, compat) and absent from the SOS board (documented choice).
+        raw = H.make_envelope(self.secret, event_type=1, priority=1,
+                              payload=H.sos_payload(safety_state=4))
+        self.assertEqual(self._ingest(raw).json()["accepted"], 1)
+        H.add_owner(self.cfg, "o", self.fid)
+        sid = H.login(self.client, "o")
+        active = self.client.get(f"/api/v1/fields/{self.fid}/sos/active",
+                                 cookies=H.sess(sid)).json()["active"]
+        self.assertEqual(active, [])
+        evs = self.client.get(f"/api/v1/fields/{self.fid}/events?type=SOS",
+                              cookies=H.sess(sid)).json()["events"]
+        self.assertEqual(len(evs), 1)
+        self.assertIsNone(evs[0]["anon8"])
+
     # ── rejections (reason == vendored module vocabulary) ────────────────────
     def test_bad_signature(self) -> None:
         raw = H.make_envelope(self.secret, event_type=1, priority=1,

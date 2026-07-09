@@ -273,6 +273,18 @@ def upsert_roster(conn: sqlite3.Connection, field_id_hex: str,
     conn.commit()
 
 
+def roster_by_member_token(conn: sqlite3.Connection, field_id_hex: str,
+                           token: str) -> Optional[dict]:
+    """Resolve a member_token (plaintext) to its roster row within this field
+    (§10.4 app-bundle auth). The stored value is the SHA-256 digest only; a
+    rotated-away token no longer matches any row. None ⇒ 401."""
+    from . import cloudauth
+    r = conn.execute(
+        "SELECT * FROM roster WHERE field_id_hex = ? AND member_token_sha256 = ?",
+        (field_id_hex, cloudauth.token_digest(token))).fetchone()
+    return dict(r) if r else None
+
+
 def list_roster(conn: sqlite3.Connection, field_id_hex: str) -> list[dict]:
     rows = conn.execute(
         "SELECT anon8, role, joined_ms, note FROM roster WHERE field_id_hex = ? "
@@ -306,6 +318,20 @@ def store_envelope(conn: sqlite3.Connection, field_id_hex: str, env, canonical:
     Returns (status, event_id) where status is 'accepted' | 'duplicate'."""
     event_id = env.envelope_id.hex()
     source_node = env.last_relay_id or ("author-" + env.author_key[:8].hex())
+    # anon8 backfill (E3-follow-up): STATUS/SOS envelopes carry no anon8 in their
+    # payload, so the SOS-active twin (which groups by anon8, apistore §8.4) would
+    # never see a direct-cloud SOS. Resolve it from the ROSTER, keyed by
+    # (field_id, author_pubkey): the member declared this anon8 at join and PROVED
+    # the anon8↔pubkey↔field binding with the join_mac (§6.1). This is NOT derived
+    # from the author key — it is the member's own join-declared value — so the
+    # privacy decoupling (anon8 must not be *computed* from the signing identity)
+    # is intact. Payload-carried anon8 (PRESENCE/CHECKPOINT) is never overridden;
+    # an unjoined author stays NULL (stored for audit, absent from sos/active).
+    anon8 = canonical.anon8
+    if anon8 is None:
+        rr = roster_row(conn, field_id_hex, env.author_key.hex())
+        if rr is not None and rr["anon8"]:
+            anon8 = rr["anon8"]
     exists = conn.execute(
         "SELECT 1 FROM events WHERE event_id = ? AND field_id_hex = ?",
         (event_id, field_id_hex)).fetchone()
@@ -329,7 +355,7 @@ def store_envelope(conn: sqlite3.Connection, field_id_hex: str, env, canonical:
         """,
         (event_id, canonical.event_type, canonical.priority, seen_iso, seen_iso,
          source_node, source_node, env.expires_at_hlc.ms or None, None,
-         json.dumps(canonical.payload, sort_keys=True), canonical.anon8,
+         json.dumps(canonical.payload, sort_keys=True), anon8,
          canonical.safety_state, canonical.lat_1e7, canonical.lng_1e7,
          canonical.acc_m, field_id_hex, raw_hex),
     )
@@ -357,6 +383,32 @@ def _route(conn: sqlite3.Connection, event_id: str, seen_iso: str,
         "packet_seq, action, reason) VALUES (?, ?, ?, 'Cloud', ?, 0, ?, ?)",
         (event_id, seen_iso, source_node, source_node, action, reason),
     )
+
+
+# ── app-bundle downlink (§10.4) ──────────────────────────────────────────────
+def admin_broadcasts(conn: sqlite3.Connection, field_id_hex: str, now_ms: int,
+                     limit: int = 50) -> list[dict]:
+    """The newest ≤`limit` ADMIN_BROADCAST events of this field still within
+    their own envelope TTL, returned as the ORIGINAL envelope bytes (b64),
+    ordered `first_seen_ms ASC` (§10.4). Only stored envelope events have
+    `raw_envelope_hex`; gateway-sync/LAN rows are excluded."""
+    import base64
+    rows = conn.execute(
+        "SELECT event_id, first_seen_at, raw_envelope_hex FROM events "
+        "WHERE field_id_hex = ? AND event_type = 'ADMIN_BROADCAST' "
+        "AND raw_envelope_hex IS NOT NULL "
+        "AND (expires_at_ms IS NULL OR expires_at_ms > ?) "
+        "ORDER BY first_seen_at DESC, event_id ASC LIMIT ?",
+        (field_id_hex, now_ms, limit)).fetchall()
+    out = []
+    for r in reversed(rows):        # newest ≤limit, then present chronologically
+        out.append({
+            "envelope_b64": base64.b64encode(bytes.fromhex(r["raw_envelope_hex"])
+                                             ).decode(),
+            "event_id": r["event_id"],
+            "first_seen_ms": apistore.iso_to_ms(r["first_seen_at"]),
+        })
+    return out
 
 
 # ── field-scoped ack (§9 delta 4) ────────────────────────────────────────────

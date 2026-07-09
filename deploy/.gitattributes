@@ -1,0 +1,7 @@
+# These are Linux VPS artifacts. Force LF on checkout regardless of the host's
+# autocrlf so shell shebangs and systemd/Caddy configs are never CRLF-corrupted.
+*.sh            text eol=lf
+*.tmpl          text eol=lf
+*.example       text eol=lf
+.gitattributes  text eol=lf
+Caddyfile.example text eol=lf

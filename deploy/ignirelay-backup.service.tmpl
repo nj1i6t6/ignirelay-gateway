@@ -1,0 +1,11 @@
+# Rendered to /etc/systemd/system/${IGNI_SERVICE_NAME}-backup.service by
+# 50_backup_install.sh. Oneshot: runs backup_now.sh as the service user.
+[Unit]
+Description=IgniRelay gateway daily SQLite backup
+
+[Service]
+Type=oneshot
+User=${IGNI_SERVICE_USER}
+Group=${IGNI_SERVICE_USER}
+Environment=IGNI_ENV_FILE=${IGNI_SRC_DIR}/deploy/deploy.env
+ExecStart=/usr/bin/env bash ${IGNI_SRC_DIR}/deploy/backup_now.sh

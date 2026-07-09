@@ -1,0 +1,34 @@
+# Rendered to /etc/caddy/Caddyfile by 30_proxy.sh (envsubst: only ${IGNI_*} are
+# substituted; Caddy placeholders like {remote_host} are left literal).
+#
+# Automatic HTTPS: Caddy obtains + renews a real Let's Encrypt certificate for
+# the site address, redirects HTTP→HTTPS, and reverse-proxies to the loopback
+# app. This is a normal, standards-compliant cert chain (NOT self-signed).
+
+{
+	email ${IGNI_ACME_EMAIL}
+}
+
+${IGNI_DOMAIN} {
+	encode gzip
+
+	# Forward the real client IP so per-IP rate limits work (cloud_api_v1 §11).
+	reverse_proxy ${IGNI_BIND_HOST}:${IGNI_BIND_PORT} {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up Host {host}
+	}
+
+	# Defense-in-depth headers. The webapp is same-origin with zero external
+	# resources (C7); HSTS is safe once TLS is confirmed working.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/${IGNI_DOMAIN}.access.log
+	}
+}

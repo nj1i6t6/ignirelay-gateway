@@ -1,0 +1,33 @@
+# Rendered to /etc/systemd/system/${IGNI_SERVICE_NAME}.service by 40_service.sh.
+# Runs uvicorn as a NON-ROOT user, bound to loopback (the proxy is public).
+[Unit]
+Description=IgniRelay cloud gateway (uvicorn, loopback; TLS at reverse proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${IGNI_SERVICE_USER}
+Group=${IGNI_SERVICE_USER}
+WorkingDirectory=${IGNI_SRC_DIR}
+# api.py selects its config from this env var (see DEPLOY_LAN.md §6-B precedent).
+Environment=IGNIRELAY_GATEWAY_CONFIG=${IGNI_CLOUD_CONFIG}
+ExecStart=${IGNI_SRC_DIR}/.venv/bin/uvicorn ignirelay_gateway.api:app --host ${IGNI_BIND_HOST} --port ${IGNI_BIND_PORT}
+Restart=on-failure
+RestartSec=3
+
+# --- hardening (least privilege; enforces the "never root" red line) ---
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+# The only writable path is the state dir (config, DB, backups).
+ReadWritePaths=${IGNI_STATE_DIR}
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,35 @@
+# Alternative reverse proxy: nginx + certbot (instead of Caddy / 30_proxy.sh).
+# Documented in DEPLOY_CLOUD.md §6. Not auto-rendered — edit the two @DOMAIN@ /
+# @BIND@ spots (or run `sed`), drop into /etc/nginx/sites-available/ignirelay, symlink
+# into sites-enabled, then let certbot manage TLS + auto-renew.
+# Edit the two sentinels below: @DOMAIN@ (your FQDN) and @BIND@ (127.0.0.1:8088).
+#
+#   sudo apt-get install -y nginx certbot python3-certbot-nginx
+#   sudo cp deploy/nginx-ignirelay.conf.example /etc/nginx/sites-available/ignirelay
+#   #   replace @DOMAIN@ / @BIND@ below
+#   sudo ln -sf /etc/nginx/sites-available/ignirelay /etc/nginx/sites-enabled/ignirelay
+#   sudo nginx -t && sudo systemctl reload nginx
+#   sudo certbot --nginx -d @DOMAIN@ --agree-tos -m @ACME_EMAIL@ --redirect
+#   # certbot installs a systemd timer that auto-renews; verify:
+#   sudo systemctl list-timers | grep certbot
+#   sudo certbot renew --dry-run
+
+# Before certbot runs this is a plain :80 server (certbot rewrites it to add the
+# :443 TLS server and the 80→443 redirect). Never ship a self-signed cert.
+server {
+	listen 80;
+	listen [::]:80;
+	server_name @DOMAIN@;
+
+	# Proxy everything to the loopback app; forward the client IP for §11.
+	location / {
+		proxy_pass http://@BIND@;
+		proxy_set_header Host              $host;
+		proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_read_timeout 60s;
+	}
+
+	# Cap upload bodies (map PUT ≤ 8 MB per cloud_api_v1 §10; small margin).
+	client_max_body_size 10m;
+}

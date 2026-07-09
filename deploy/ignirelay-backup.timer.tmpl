@@ -1,0 +1,12 @@
+# Rendered to /etc/systemd/system/${IGNI_SERVICE_NAME}-backup.timer by
+# 50_backup_install.sh. Daily, catch-up if the box was off (Persistent).
+[Unit]
+Description=Run the IgniRelay gateway backup daily
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

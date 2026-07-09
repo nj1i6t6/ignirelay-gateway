@@ -1,0 +1,23 @@
+{
+  "field_secrets_b64": [],
+  "admin_token": "",
+  "db_path": "data/gateway.sqlite",
+
+  "node_heartbeat_interval_ms": 300000,
+  "node_stale_factor": 3,
+  "events_default_limit": 100,
+  "events_max_limit": 500,
+
+  "ingest_ip_burst": 30,
+  "ingest_ip_per_min": 10,
+  "ingest_field_burst": 300,
+  "ingest_field_per_min": 100,
+  "join_ip_burst": 10,
+  "join_ip_per_min": 3,
+  "login_fail_window_s": 900,
+  "login_fail_max": 5,
+  "bundle_ip_per_min": 12,
+  "session_lifetime_s": 86400,
+
+  "pbkdf2_iterations": 600000
+}

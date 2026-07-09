@@ -660,3 +660,28 @@ E1 contract sign-off: 2026-07-09
 - 效力: E2 AI 交付物凍結為 READY 狀態；**Owner 授權開 E3**（雲端伺服器實作）。E2 §10 八項證據待 Owner 日後真 VPS 回填才轉 PASS。
 - repo 同步備註: gateway `main` 本地 ahead 5、App `main` ahead 4，尚未 push 到 GitHub（不影響施工；日後同步再處理）。
 - next: **開 E3**——只做 E3，不執行 VPS 部署、不填 E2 PASS、不開 E4/E5/E6/E7/EC；嚴守 `cloud_api_v1.md`，不改 frozen contracts，不改 C1 API 語意。
+
+---
+
+## [2026-07-09] E3 — 雲端伺服器實作 DONE — 執行者：Claude（施工 AI，Owner 授權；E1 sign-off + C2 前置已具備）
+
+- repo\commit: ignirelay-gateway `e0126f7`（`[E3] cloud server: multi-field ingest / auth / read twins / join`）＋本 STATUS commit。**未執行 VPS 部署、未填 E2 PASS、未開 E4/E5/E6/E7/EC。嚴守 `cloud_api_v1.md`（rev cloud-api-v1-1，凍結），不改 frozen contracts，不改 C1 API 語意。**
+- 形態切換: **同一 codebase**，config `deployment_form`（"lan" 預設｜"cloud"）；`api.create_app` 在 cloud 時回傳 cloud app，E2 systemd 同一支 `api:app`（cloud_api_v1 §2）。LAN 形態行為零變更。
+- 驗證「重用非重寫」（§8.1／§12.5，MASTER §E3 point 3）:
+  - 新增 vendored `ignirelay_gateway/keys.py`＋`envelope.py`（lab B2 reference 的逐位元組拷貝，同 `wire.py` vendoring 紀律），以 `tests/test_envelope_conformance.py` 釘死於凍結 App corpus `IgniRelay/docs/specs/wire_conformance_v1.json`（**108 樣本、38 signed、1 control 全過**）。
+  - 依賴 `cryptography==47.0.0`（附錄 F 為 lab/gateway 白名單，Ed25519/HKDF；同 lab B2 記錄的 py3.14 環境 pin 偏差——43.x 無 cp314 wheel、47.x API 相同、由 conformance 證）。
+  - `cloud_ingest.verify_envelope` 跑 §8.1 順序管線（checks 1–11）**全走 vendored 模組**；reason 字彙＝App dispatcher（`envelope_dispatcher_v2.dart`）。`test_cloud_same_path` 以**模組 identity**（`cloud_ingest.ev is envelope`）＋reason 字串等值證同一 code path。
+- 交付端點（cloud_api_v1.md）: `POST /api/v1/ingest`（EventEnvelope v3 batch ≤100 b64、per-item accepted/duplicate/rejected+reason、per-IP+per-field token bucket）／`POST …/{fid}/join`（join_mac＝HKDF `ignirelay/cloud-join/v1`、member_token 發放/輪換、staff QR 兌換）／`auth/{login,logout,session}`（PBKDF2-HMAC-SHA256 ≥600000+per-account salt、server-side session、HttpOnly/Secure cookie、per-username 登入節流 5/15min）／讀取孿生 `events`·`events/{id}`·`sos/active`·`presence`·`nodes`·`export.{csv,json}`＋`sos/{id}/ack`＋`GET/PATCH {fid}` meta＋`roster`＋`staff-token/rotate`（session、owner/staff 角色矩陣、archived=owner-only、逐 field scoped）。
+- 資料層: 新增 cloud tables（fields／owner_accounts／account_bindings／sessions／staff_tokens／gateway_sync_tokens／roster）additive；events 加 `field_id_hex`/`origin`/`raw_envelope_hex`（LAN 列 NULL）；sos_acks 加 `field_id_hex`。apistore 讀取函式加 additive `field_id_hex` scope（None=LAN 不變）。CLI：`field-add`/`owner-add`/`owner-remove`/`staff-token-rotate`（secret 存 600 config、DB 只存 token DIGEST、plaintext 只印一次）。
+- **DoD 全 PASS（G1 證據，2026-07-09）**:
+  - **D1 GATE-GW 綠**：`python -m unittest discover -s tests` → **Ran 155 tests, OK (skipped=1)**（C7 時 101 → E3 +~54：conformance 4／ingest 18／auth+read 18／join 8／same-path 2／cli 4）。skipped=1＝LAN live-pipeline bsim 測試（Windows 無 bsim，C4 既有）。
+  - **D2 cloud 形態本機啟動**：`IGNIRELAY_GATEWAY_CONFIG=<cloud cfg> uvicorn ignirelay_gateway.api:app --host 127.0.0.1 --port 8099` → `/api/v1/health` 200 `{"version":"cloud-v1"}`；無 session 讀取 401；login 200；帶 session events 200；`/api/v1/auth/session` 回 `{"username":"owner","fields":[{...,"role":"owner"}]}`；ingest 無憑證可達（回 per-item malformed-base64）。
+  - **D3 同一驗證 code path**：`test_cloud_same_path`（module identity + reason 等值）綠。
+  - **D4 LAN 零退化**：E3 前既有測試（B4/C2/C4/C6/C7）原樣全綠（155 內含）。
+- frozen/scope 檢查: `wire.py`／`docs/API_V1.md`／`docs/specs/cloud_api_v1.md`／`webapp/` `git diff` 空（未動）；App repo clean（未動）；`d0-hw-retarget` 未碰；未開 E4–E7/EC。
+- deviations（如實記載，供 Owner/Codex 審）:
+  1. **envelope SOS 無 anon8**：App 的 `anon_user_id` 為 CSPRNG、**刻意與 author key 解耦**（隱私，`anon_identity.dart`），且 `StatusUpdateData` payload 不帶 anon 欄；故 cloud 只從 PRESENCE/CHECKPOINT payload 取 anon8，SOS/STATUS 存 NULL（**絕不由 author key 推導**——否則破壞隱私契約）。影響：E3 直接 envelope ingest 的 SOS 不進 `sos/active`（該 twin 需 anon8）；SOS 看板的 anon8 來源屬 E5 gateway-sync（C1 schema 帶 anon8）／E6。此為 §8.1 storage 對 envelope SOS anon8 未明定的忠實、非發明填法。
+  2. **「LAN vs cloud 同 reason」**落實為「cloud reason == vendored 共用模組字彙」：LAN 驗的是 LORA-WIRE frame（Ed25519 不過 LoRa，OD-2），無法餵同一「壞信封」；故以 §8.1（凍結後定義 ingest＝EventEnvelope v3 驗證＋App dispatcher 字彙）為準，證 cloud 走 vendored 模組同 code path。
+  3. **source_node（envelope 來源）**＝`last_relay_id` 或 `author-<pubkey[:8]>` 短標（server-side 顯示用；envelope 本就公開帶 author_pubkey，wire 零新增鏈結）。
+  4. 未實作 map/calibration/app-bundle/gateway-sync 端點（屬 E5/E6/E7，MASTER §E3 列舉外）。gateway_sync_token 仍於 field-add 佈建（存 digest，供 E5）。
+- next: 等 Owner/Codex 審 E3。之後依 Owner 指示才開後續（E4 App 整合／E5 gateway-sync／E6 後台／E7 地圖）。E2 §10 VPS USER-GATE 仍待 Owner 真機回填（與 E3 無關）。

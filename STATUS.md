@@ -605,3 +605,14 @@ packet logs.
 - 結論：**`STAGE-C-EXIT: PASS`（Owner-authorized 2026-07-01）**。Stage C 結案。
 - caveat 不變：純 bsim / native 模擬，DK 交叉未燒錄、零實機 RF、零續航；LAN 管線以 test-signed SOS 證明（正式 field secret 待 Stage D）。
 - next：**不自行入場 Stage D/E**，待 Owner 指示。硬體採購由 Owner 依 B10 報告執行；Stage D 入場條件（B10 DONE）已滿足。
+
+---
+
+## [2026-07-09] E1 — cloud_api_v1 契約草案 READY-FOR-REVIEW — 執行者：Claude（施工 AI，Owner 明示授權代作主理 AI 任務 E1）
+
+- repo\commit: ignirelay-gateway `162ade7`（`[E1] cloud API and map calibration contract draft`，新增 `docs/specs/cloud_api_v1.md`，docs-only）；本 STATUS commit。**搭配 App repo `75a2f59`**（map_calibration_v1.md＋generator＋vectors＋Dart conformance 測試；完整 E1 條目與 gate 證據記於 App repo STATUS.md 2026-07-09 條目）。
+- 任務性質: **僅 E1（雲端契約草案）**——零 code 變更、零實作（E3 才實作）；`docs/API_V1.md`（C1 凍結）與 `webapp/` 未動（`git diff` 空）；`api.py`/`apistore.py`/`db.py`/`cli.py` 未動；**未宣稱 E1 frozen / E1 contract sign-off / Stage E DONE**——現況＝READY-FOR-REVIEW，等 Owner/Codex 簽核後才依 MASTER 附錄 B 凍結。
+- 交付: `docs/specs/cloud_api_v1.md`（rev `cloud-api-v1-1`）＝生命週期 created→active→closed→archived＋field-add／owner-staff-member＋staff QR＋member join（join_mac）＋member_token／peer_visibility（SOS 永不可遮蔽）／`POST /api/v1/ingest`（≤100 b64、dispatcher 逐字 reason、必須重用 B2/B4 系驗證管線）／gateway-sync（C1 schema＋gateway_sync_token）／C1 讀 API `/api/v1/fields/{fid}` 前綴（語意零變更）／PBKDF2 ≥600000＋session／map＋calibration（只存 control points）／app-bundle／ecare 兩欄 nullable（EC 前置，不開 EC）／rate limit／錯誤模型擴充／§14 deviations 供審。
+- 驗證: 佔位字閘 `TBD|TODO_CONTRACT|PLACEHOLDER` → 0 hits；`git status` 僅 1 新檔；GATE-GW 未重跑（docs-only、零 code 變更，C 階段測試面不受影響）。
+- 審查重點（§14）: ①gateway-sync 為獨立端點（OD-2：LoRa 不攜 Ed25519，閘道無原信封可傳）②join 需 join_mac 證明（新 HKDF info `ignirelay/cloud-join/v1`，零 wire 變更）③roster-staff vs console-staff 拆分④duplicate＝first-accepted-wins⑤ecare_api_key 僅 app-bundle 全值下行。
+- next: 等 Owner/Codex 審查簽核；簽核後 Owner 記 `E1 contract sign-off` → 附錄 B 凍結 → 才開 E3。

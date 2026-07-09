@@ -40,6 +40,22 @@ def load_vectors() -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def envelope_corpus_path() -> Path:
+    return app_dir() / "docs" / "specs" / "wire_conformance_v1.json"
+
+
+def load_envelope_corpus() -> dict:
+    """The frozen EventEnvelope v3 corpus (B2/B3) — pins the vendored gateway
+    `envelope`/`keys` modules identical to the App single source (E3 §8.1)."""
+    path = envelope_corpus_path()
+    if not path.exists():
+        raise FileNotFoundError(
+            f"App envelope corpus not found at {path}; set IGNIRELAY_APP_DIR to "
+            f"the App repo root."
+        )
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def test_field_secret() -> bytes:
     """The TEST-ONLY corpus field_join_secret (bytes)."""
     return bytes.fromhex(load_vectors()["test_field"]["field_join_secret_hex"])

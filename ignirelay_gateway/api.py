@@ -49,10 +49,14 @@ _STATUS_CODE_TO_ERROR = {
 
 # ── error envelope (API_V1.md §5) ────────────────────────────────────────────
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, detail: Optional[str] = None):
+    def __init__(self, status: int, code: str, detail: Optional[str] = None,
+                 headers: Optional[dict] = None):
         self.status = status
         self.code = code
         self.detail = detail
+        # E3: optional response headers (e.g. Retry-After on 429). LAN never
+        # sets this and the LAN handler ignores it → C1 behavior unchanged.
+        self.headers = headers
 
 
 class IgniJSONResponse(JSONResponse):
@@ -104,6 +108,13 @@ def load_runtime_config() -> GatewayConfig:
 def create_app(config: Optional[GatewayConfig] = None,
                webapp_dir: Optional[Path] = None) -> FastAPI:
     cfg = config if config is not None else load_runtime_config()
+
+    # E3: one codebase, deployment form selected by config (cloud_api_v1.md §2).
+    # The LAN builder below is unchanged; cloud is a separate app object.
+    if cfg.is_cloud():
+        from . import cloud
+        return cloud.create_cloud_app(cfg, webapp_dir)
+
     webapp = (webapp_dir or _DEFAULT_WEBAPP).resolve()
 
     app = FastAPI(

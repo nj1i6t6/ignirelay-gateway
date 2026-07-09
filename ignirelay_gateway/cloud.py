@@ -1,0 +1,594 @@
+"""IgniRelay gateway — cloud form (E3, FastAPI). Implements cloud_api_v1.md
+(rev cloud-api-v1-1, frozen): multi-field `/api/v1/*` — envelope ingest, member
+join, owner/staff login + sessions, and the C1 read twins scoped per field.
+
+ONE codebase: `api.create_app` returns this app when `deployment_form=="cloud"`.
+The error envelope, param validation, and static serving are reused verbatim
+from `api.py` (C1 §5), so cloud responses are C1-shaped. Verification is the
+VENDORED envelope/keys modules via `cloud_ingest` — the SAME code path the App
+dispatcher + B2 reference use, not a re-implementation (§8.1 / §12.5).
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from . import apistore, cloud_ingest, cloudauth, cloudstore, db, keys
+from .api import (ApiError, IgniJSONResponse, _error_response, _now_ms,
+                  _parse_int, _STATUS_CODE_TO_ERROR)
+from .cloud_ingest import FieldVerifier
+from .config import GatewayConfig
+
+CLOUD_VERSION = "cloud-v1"
+SESSION_COOKIE = "ig_cloud_session"
+CLOUD_JOIN_HKDF_INFO = b"ignirelay/cloud-join/v1"
+JOIN_REPLAY_WINDOW_MS = 48 * 60 * 60 * 1000
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_WEBAPP = _REPO_ROOT / "webapp"
+_FID_RE = __import__("re").compile(r"^[0-9a-f]{32}$")
+
+
+# ── app factory ──────────────────────────────────────────────────────────────
+def create_cloud_app(cfg: GatewayConfig,
+                     webapp_dir: Optional[Path] = None) -> FastAPI:
+    webapp = (webapp_dir or _DEFAULT_WEBAPP).resolve()
+    app = FastAPI(title="IgniRelay Gateway Cloud API", version=CLOUD_VERSION,
+                  default_response_class=IgniJSONResponse,
+                  docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.config = cfg
+    app.state.webapp_dir = webapp
+    app.state.rl = cloudauth.RateLimiter()
+    rl = cfg.rate_limits
+    app.state.login_throttle = cloudauth.LoginThrottle(
+        rl["login_fail_window_s"], rl["login_fail_max"])
+
+    conn = db.connect(Path(cfg.db_path))
+    cloudstore.init_cloud_schema(conn)
+    conn.close()
+
+    _register_handlers(app)
+    _register_routes(app)
+    return app
+
+
+def _open_db(request: Request):
+    return db.connect(Path(request.app.state.config.db_path))
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _register_handlers(app: FastAPI) -> None:
+    @app.exception_handler(ApiError)
+    async def _on_api_error(request: Request, exc: ApiError):  # noqa: ANN202
+        return _error_response(exc.status, exc.code, exc.detail,
+                               headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _on_http_exc(request: Request, exc: StarletteHTTPException):  # noqa: ANN202
+        code = _STATUS_CODE_TO_ERROR.get(exc.status_code, "error")
+        return _error_response(exc.status_code, code,
+                               headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(Exception)
+    async def _on_unexpected(request: Request, exc: Exception):  # noqa: ANN202
+        return _error_response(500, "internal", "internal server error")
+
+
+# ── auth helpers ─────────────────────────────────────────────────────────────
+def _session_username(request: Request, conn) -> Optional[str]:
+    sid = request.cookies.get(SESSION_COOKIE)
+    if not sid:
+        return None
+    return cloudstore.session_user(conn, sid, _now_ms())
+
+
+def _require_session(request: Request, conn) -> str:
+    user = _session_username(request, conn)
+    if user is None:
+        raise ApiError(401, "unauthorized")
+    return user
+
+
+def _require_field_role(request: Request, conn, fid: str,
+                        owner_only: bool = False) -> tuple[str, str, dict]:
+    """Session + a binding for {fid}. Returns (username, role, field_row).
+    Enforces §4 (archived → owner-only) and owner_only endpoints."""
+    if not _FID_RE.match(fid):
+        raise ApiError(404, "not_found")
+    field = cloudstore.get_field(conn, fid)
+    if field is None:
+        raise ApiError(404, "not_found")
+    user = _require_session(request, conn)
+    role = cloudstore.role_for(conn, user, fid)
+    if role is None:
+        raise ApiError(403, "forbidden")
+    if owner_only and role != "owner":
+        raise ApiError(403, "forbidden")
+    if field["status"] == "archived" and role != "owner":
+        raise ApiError(403, "forbidden")   # §4: archived is owner-only
+    return user, role, field
+
+
+def _rate(request: Request, bucket: str, key: str) -> None:
+    cfg: GatewayConfig = request.app.state.config
+    rl = cfg.rate_limits
+    burst = rl[f"{bucket}_burst"] if f"{bucket}_burst" in rl else rl.get(
+        f"{bucket}_per_min", 60)
+    per_min = rl.get(f"{bucket}_per_min", 60)
+    ok, retry = request.app.state.rl.check(bucket, key, burst, per_min)
+    if not ok:
+        raise ApiError(429, "rate_limited", headers={"Retry-After": str(retry)})
+
+
+# ── routes ───────────────────────────────────────────────────────────────────
+def _register_routes(app: FastAPI) -> None:
+
+    @app.get("/api/v1/health")
+    async def health():  # noqa: ANN202
+        return {"status": "ok", "version": CLOUD_VERSION, "now_ms": _now_ms()}
+
+    # ── auth ─────────────────────────────────────────────────────────────────
+    @app.post("/api/v1/auth/login")
+    async def login(request: Request):  # noqa: ANN202
+        body = await _json_object(request)
+        username = body.get("username")
+        password = body.get("password")
+        if not isinstance(username, str) or not isinstance(password, str):
+            raise ApiError(400, "bad_request", "username and password required")
+        throttle = request.app.state.login_throttle
+        if throttle.is_locked(username):
+            raise ApiError(429, "rate_limited", headers={"Retry-After": "60"})
+        conn = _open_db(request)
+        try:
+            stored = cloudstore.account_hash(conn, username)
+            ok = stored is not None and cloudauth.verify_password(password, stored)
+            if not ok:
+                throttle.record_failure(username)
+                raise ApiError(401, "unauthorized")
+            throttle.reset(username)
+            cfg: GatewayConfig = request.app.state.config
+            sid = secrets.token_urlsafe(32)
+            cloudstore.create_session(conn, sid, username, _now_ms(),
+                                      cfg.rate_limits["session_lifetime_s"])
+            fields = cloudstore.bindings_for(conn, username)
+        finally:
+            conn.close()
+        resp = IgniJSONResponse({"username": username,
+                                 "fields": _binding_view(fields)})
+        resp.set_cookie(SESSION_COOKIE, sid, httponly=True, secure=True,
+                        samesite="lax", path="/")
+        return resp
+
+    @app.post("/api/v1/auth/logout")
+    async def logout(request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            _require_session(request, conn)
+            sid = request.cookies.get(SESSION_COOKIE)
+            if sid:
+                cloudstore.delete_session(conn, sid)
+        finally:
+            conn.close()
+        resp = Response(status_code=204)
+        resp.delete_cookie(SESSION_COOKIE, path="/")
+        return resp
+
+    @app.get("/api/v1/auth/session")
+    async def session(request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            user = _require_session(request, conn)
+            fields = cloudstore.bindings_for(conn, user)
+        finally:
+            conn.close()
+        return {"username": user, "fields": _binding_view(fields)}
+
+    # ── ingest (no credential; self-certifying) ──────────────────────────────
+    @app.post("/api/v1/ingest")
+    async def ingest(request: Request):  # noqa: ANN202
+        _rate(request, "ingest_ip", _client_ip(request))
+        body = await _json_object(request)
+        envelopes = body.get("envelopes")
+        if not isinstance(envelopes, list) or not envelopes:
+            raise ApiError(400, "bad_request", "envelopes must be a non-empty array")
+        if len(envelopes) > 100:
+            raise ApiError(413, "payload_too_large")
+
+        cfg: GatewayConfig = request.app.state.config
+        conn = _open_db(request)
+        try:
+            verifiers = _field_verifiers(conn, cfg)
+            now_ms = _now_ms()
+            seen_iso = db.now_iso()
+            results: list[dict[str, Any]] = []
+            accepted = duplicates = rejected = 0
+            for item in envelopes:
+                res = cloud_ingest.verify_envelope(item, verifiers, now_ms)
+                if res.reason is not None:
+                    results.append({"status": "rejected", "reason": res.reason})
+                    rejected += 1
+                    continue
+                _rate(request, "ingest_field", res.env.field_id.hex())
+                canonical = cloud_ingest.decode_canonical(res.env)
+                status, event_id = cloudstore.store_envelope(
+                    conn, res.env.field_id.hex(), res.env, canonical,
+                    res.raw.hex(), seen_iso)
+                results.append({"status": status, "event_id": event_id})
+                if status == "accepted":
+                    accepted += 1
+                else:
+                    duplicates += 1
+        finally:
+            conn.close()
+        return {"results": results, "accepted": accepted,
+                "duplicates": duplicates, "rejected": rejected}
+
+    # ── join (no credential; join_mac is the proof) ──────────────────────────
+    @app.post("/api/v1/fields/{fid}/join")
+    async def join(fid: str, request: Request):  # noqa: ANN202
+        _rate(request, "join_ip", _client_ip(request))
+        if not _FID_RE.match(fid):
+            raise ApiError(404, "not_found")
+        body = await _json_object(request)
+        try:
+            anon8 = bytes.fromhex(str(body["anon8"]))
+            pubkey = bytes.fromhex(str(body["author_pubkey"]))
+            ts_ms = int(body["ts_ms"])
+            join_mac = bytes.fromhex(str(body["join_mac"]))
+        except (KeyError, ValueError, TypeError):
+            raise ApiError(400, "bad_request", "malformed join body")
+        if len(anon8) != 8 or len(pubkey) != 32 or len(join_mac) != 32:
+            raise ApiError(400, "bad_request", "field length")
+        staff_token = body.get("staff_invite_token")
+
+        cfg: GatewayConfig = request.app.state.config
+        conn = _open_db(request)
+        try:
+            field = cloudstore.get_field(conn, fid)
+            if field is None:
+                raise ApiError(404, "not_found")
+            if field["status"] not in ("created", "active"):
+                raise ApiError(403, "field_closed")
+            if abs(_now_ms() - ts_ms) > JOIN_REPLAY_WINDOW_MS:
+                raise ApiError(401, "join_rejected", "replay-window")
+            secret = _field_secret(cfg, fid)
+            if secret is None or not _verify_join_mac(
+                    secret, fid, anon8, pubkey, ts_ms, join_mac):
+                raise ApiError(401, "join_rejected")
+            role = "member"
+            if staff_token is not None:
+                digest = cloudstore.staff_token_digest(conn, fid)
+                if not isinstance(staff_token, str) or digest is None or \
+                        not cloudauth.token_matches(staff_token, digest):
+                    raise ApiError(403, "staff_token_invalid")
+                role = "staff"
+            member_token, mt_digest = cloudauth.new_token()
+            cloudstore.upsert_roster(conn, fid, pubkey.hex(), anon8.hex(), role,
+                                     _now_ms(), mt_digest)
+            eff_role = cloudstore.roster_row(conn, fid, pubkey.hex())["role"]
+        finally:
+            conn.close()
+        return {"member_token": member_token, "role": eff_role,
+                "field": {"field_id_hex": fid, "name": field["name"],
+                          "status": field["status"]},
+                "policy": {"peer_visibility": field["peer_visibility"]}}
+
+    # ── field metadata + config (session) ────────────────────────────────────
+    @app.get("/api/v1/fields/{fid}")
+    async def field_meta(fid: str, request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            field = cloudstore.get_field(conn, fid)
+        finally:
+            conn.close()
+        return {"field_id_hex": fid, "name": field["name"],
+                "status": field["status"],
+                "peer_visibility": field["peer_visibility"],
+                "created_ms": field["created_ms"],
+                "status_changed_ms": field["status_changed_ms"],
+                "map": None, "calibration": None,
+                "ecare": {"base_url": None, "api_key_masked": None}}
+
+    @app.patch("/api/v1/fields/{fid}")
+    async def patch_field(fid: str, request: Request):  # noqa: ANN202
+        body = await _json_object(request)
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid, owner_only=True)
+            if "status" in body:
+                new = body["status"]
+                if new not in cloudstore.VALID_STATUSES:
+                    raise ApiError(400, "bad_request", "invalid status")
+                err = cloudstore.set_field_status(conn, fid, new, _now_ms())
+                if err == "invalid_transition":
+                    raise ApiError(409, "invalid_transition")
+                if err == "not_found":
+                    raise ApiError(404, "not_found")
+            if "peer_visibility" in body:
+                pv = body["peer_visibility"]
+                if pv not in ("all", "staff_only"):
+                    raise ApiError(400, "bad_request", "invalid peer_visibility")
+                cloudstore.set_peer_visibility(conn, fid, pv)
+            field = cloudstore.get_field(conn, fid)
+        finally:
+            conn.close()
+        return {"field_id_hex": fid, "status": field["status"],
+                "peer_visibility": field["peer_visibility"]}
+
+    # ── read twins (session, owner/staff; scoped to {fid}) ────────────────────
+    @app.get("/api/v1/fields/{fid}/events")
+    async def events(fid: str, request: Request):  # noqa: ANN202
+        cfg: GatewayConfig = request.app.state.config
+        q = request.query_params
+        type_, priority, since_ms = _common_filters(q)
+        limit = (_parse_int(q["limit"], "limit", minimum=1,
+                            maximum=cfg.events_max_limit)
+                 if "limit" in q else cfg.events_default_limit)
+        offset = _parse_int(q["offset"], "offset", minimum=0) if "offset" in q else 0
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            objs = apistore.filtered_events(conn, type_=type_, priority=priority,
+                                            since_ms=since_ms, order="desc",
+                                            field_id_hex=fid)
+        finally:
+            conn.close()
+        return {"events": objs[offset:offset + limit], "total": len(objs)}
+
+    @app.get("/api/v1/fields/{fid}/events/{event_id}")
+    async def event_detail(fid: str, event_id: str, request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            detail = apistore.event_detail(conn, event_id, field_id_hex=fid)
+        finally:
+            conn.close()
+        if detail is None:
+            raise ApiError(404, "not_found")
+        return detail
+
+    @app.get("/api/v1/fields/{fid}/sos/active")
+    async def sos_active(fid: str, request: Request):  # noqa: ANN202
+        now = _now_ms()
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            active = apistore.sos_active(conn, now, field_id_hex=fid)
+        finally:
+            conn.close()
+        return {"active": active, "total": len(active), "now_ms": now}
+
+    @app.post("/api/v1/fields/{fid}/sos/{event_id}/ack")
+    async def sos_ack(fid: str, event_id: str, request: Request):  # noqa: ANN202
+        note = await _ack_note(request)
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            if not cloudstore.sos_event_exists(conn, fid, event_id):
+                raise ApiError(404, "not_found")
+            ack_id, acked_at = cloudstore.insert_sos_ack(conn, fid, event_id, note)
+        finally:
+            conn.close()
+        return IgniJSONResponse(
+            {"ack_id": ack_id, "event_id": event_id,
+             "acked_at_ms": apistore.iso_to_ms(acked_at), "note": note},
+            status_code=201)
+
+    @app.get("/api/v1/fields/{fid}/presence")
+    async def presence(fid: str, request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            rows = apistore.presence(conn, field_id_hex=fid)
+        finally:
+            conn.close()
+        return {"presence": rows, "total": len(rows)}
+
+    @app.get("/api/v1/fields/{fid}/nodes")
+    async def nodes(fid: str, request: Request):  # noqa: ANN202
+        cfg: GatewayConfig = request.app.state.config
+        now = _now_ms()
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            rows = apistore.nodes(conn, now,
+                                  heartbeat_interval_ms=cfg.node_heartbeat_interval_ms,
+                                  stale_factor=cfg.node_stale_factor,
+                                  field_id_hex=fid)
+        finally:
+            conn.close()
+        return {"nodes": rows, "total": len(rows), "now_ms": now}
+
+    @app.get("/api/v1/fields/{fid}/export.csv")
+    async def export_csv(fid: str, request: Request):  # noqa: ANN202
+        type_, priority, since_ms = _common_filters(request.query_params)
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            objs = apistore.filtered_events(conn, type_=type_, priority=priority,
+                                            since_ms=since_ms, order="asc",
+                                            field_id_hex=fid)
+        finally:
+            conn.close()
+        return Response(content=apistore.export_csv_text(objs),
+                        media_type="text/csv",
+                        headers={"content-disposition":
+                                 'attachment; filename="ignirelay-events.csv"'})
+
+    @app.get("/api/v1/fields/{fid}/export.json")
+    async def export_json(fid: str, request: Request):  # noqa: ANN202
+        type_, priority, since_ms = _common_filters(request.query_params)
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            objs = apistore.filtered_events(conn, type_=type_, priority=priority,
+                                            since_ms=since_ms, order="asc",
+                                            field_id_hex=fid)
+        finally:
+            conn.close()
+        return IgniJSONResponse(
+            {"events": objs, "total": len(objs), "exported_ms": _now_ms()},
+            headers={"content-disposition":
+                     'attachment; filename="ignirelay-events.json"'})
+
+    # ── roster + staff token (§6.2 / §6.3) ───────────────────────────────────
+    @app.get("/api/v1/fields/{fid}/roster")
+    async def roster(fid: str, request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)
+            rows = cloudstore.list_roster(conn, fid)
+        finally:
+            conn.close()
+        return {"roster": rows, "total": len(rows)}
+
+    @app.patch("/api/v1/fields/{fid}/roster/{anon8}")
+    async def patch_roster(fid: str, anon8: str, request: Request):  # noqa: ANN202
+        body = await _json_object(request)
+        role = body.get("role")
+        if role is not None and role not in ("member", "staff"):
+            raise ApiError(400, "bad_request", "invalid role")
+        set_note = "note" in body
+        note = body.get("note")
+        if set_note and note is not None and (not isinstance(note, str)
+                                              or len(note) > 200):
+            raise ApiError(400, "bad_request", "note <= 200 chars")
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid, owner_only=True)
+            ok = cloudstore.update_roster_entry(conn, fid, anon8, role, note,
+                                                set_note)
+        finally:
+            conn.close()
+        if not ok:
+            raise ApiError(404, "not_found")
+        return {"anon8": anon8, "role": role, "note": note}
+
+    @app.post("/api/v1/fields/{fid}/staff-token/rotate")
+    async def rotate_staff_token(fid: str, request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid, owner_only=True)
+            plain, digest = cloudauth.new_token()
+            now = _now_ms()
+            cloudstore.set_staff_token(conn, fid, digest, now)
+        finally:
+            conn.close()
+        return {"staff_invite_token": plain, "rotated_ms": now}
+
+    # ── static webapp (no token; last) ───────────────────────────────────────
+    @app.get("/")
+    async def index(request: Request):  # noqa: ANN202
+        return _serve(request, "index.html")
+
+    @app.get("/{asset:path}")
+    async def static_asset(asset: str, request: Request):  # noqa: ANN202
+        if asset == "api" or asset.startswith("api/"):
+            raise ApiError(404, "not_found")
+        return _serve(request, asset)
+
+
+# ── shared join / verifier helpers ───────────────────────────────────────────
+def _field_verifiers(conn, cfg: GatewayConfig) -> dict[str, FieldVerifier]:
+    """field_id_hex → FieldVerifier(status, field_mac_key) for every config
+    secret that also has a provisioned `fields` row."""
+    out: dict[str, FieldVerifier] = {}
+    for fid, mac_key in cfg.field_verifiers().items():
+        field = cloudstore.get_field(conn, fid)
+        if field is not None:
+            out[fid] = FieldVerifier(status=field["status"], field_mac_key=mac_key)
+    return out
+
+
+def _field_secret(cfg: GatewayConfig, fid: str) -> Optional[bytes]:
+    import base64
+    for b64 in cfg.field_secrets_b64:
+        secret = base64.b64decode(b64)
+        if keys.derive_field_id(secret).hex() == fid:
+            return secret
+    return None
+
+
+def cloud_join_key(field_secret: bytes) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"",
+                info=CLOUD_JOIN_HKDF_INFO).derive(field_secret)
+
+
+def join_mac(field_secret: bytes, fid: str, anon8: bytes, pubkey: bytes,
+             ts_ms: int) -> bytes:
+    import hashlib
+    import hmac
+    preimage = (CLOUD_JOIN_HKDF_INFO + b"\x00" + bytes.fromhex(fid) + anon8
+                + pubkey + ts_ms.to_bytes(8, "big"))
+    return hmac.new(cloud_join_key(field_secret), preimage, hashlib.sha256).digest()
+
+
+def _verify_join_mac(field_secret: bytes, fid: str, anon8: bytes, pubkey: bytes,
+                     ts_ms: int, provided: bytes) -> bool:
+    import hmac
+    return hmac.compare_digest(
+        join_mac(field_secret, fid, anon8, pubkey, ts_ms), provided)
+
+
+def _binding_view(bindings: list[dict]) -> list[dict]:
+    return [{"field_id_hex": b["field_id_hex"], "name": b.get("name"),
+             "status": b.get("status"), "role": b["role"]} for b in bindings]
+
+
+async def _json_object(request: Request) -> dict:
+    raw = await request.body()
+    try:
+        body = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        raise ApiError(400, "bad_request", "body must be a JSON object")
+    if not isinstance(body, dict):
+        raise ApiError(400, "bad_request", "body must be a JSON object")
+    return body
+
+
+async def _ack_note(request: Request) -> Optional[str]:
+    body = await _json_object(request)
+    note = body.get("note")
+    if note is None:
+        return None
+    if not isinstance(note, str) or len(note) > 1000:
+        raise ApiError(400, "bad_request", "note must be a string <= 1000 chars")
+    return note
+
+
+def _common_filters(q):
+    type_ = q.get("type")
+    if type_ is not None and not apistore.is_valid_type(type_):
+        raise ApiError(400, "bad_request", f"unknown type: {type_}")
+    priority = q.get("priority")
+    if priority is not None and not apistore.is_valid_priority(priority):
+        raise ApiError(400, "bad_request", f"unknown priority: {priority}")
+    since_ms = _parse_int(q["since_ms"], "since_ms", minimum=0) \
+        if "since_ms" in q else None
+    return type_, priority, since_ms
+
+
+def _serve(request: Request, rel: str) -> FileResponse:
+    webapp_dir: Path = request.app.state.webapp_dir
+    target = (webapp_dir / rel).resolve()
+    if webapp_dir not in target.parents and target != webapp_dir:
+        raise ApiError(404, "not_found")
+    if not target.is_file():
+        raise ApiError(404, "not_found")
+    return FileResponse(target)

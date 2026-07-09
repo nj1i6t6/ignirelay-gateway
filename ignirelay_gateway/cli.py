@@ -19,11 +19,16 @@ HLC replay window is enforced; omit it for a bootstrap (un-synced) gateway.
 from __future__ import annotations
 
 import argparse
+import base64
+import getpass
 import json
+import secrets
 import time
+import urllib.parse
 from collections import Counter
 from pathlib import Path
 
+from . import cloudauth, cloudstore, keys
 from .config import DEFAULT_CONFIG_PATH, GatewayConfig, init_config
 from .db import (
     DEFAULT_DB,
@@ -108,6 +113,92 @@ def _ingest_follow(conn, fields: dict[bytes, LoraField], path: Path,
     return 0
 
 
+def _now_ms() -> int:
+    return round(time.time() * 1000)
+
+
+def _cloud_command(args, config_path: Path) -> int:
+    """field-add / owner-add / owner-remove / staff-token-rotate (E3).
+
+    Secrets are generated on the box; plaintext tokens/QRs print to the terminal
+    ONCE and are never written to a log; only digests reach the DB (§12.3).
+    """
+    from .db import connect
+    cfg = _load_config(config_path)
+    conn = connect(Path(cfg.db_path))
+    try:
+        cloudstore.init_cloud_schema(conn)
+        return _cloud_dispatch(args, config_path, cfg, conn, _now_ms())
+    finally:
+        conn.close()
+
+
+def _cloud_dispatch(args, config_path: Path, cfg, conn, now: int) -> int:
+    if args.command == "field-add":
+        secret = secrets.token_bytes(32)
+        fid = keys.derive_field_id(secret).hex()
+        if cloudstore.get_field(conn, fid) is not None:
+            raise SystemExit(f"field {fid} already exists")
+        cfg.field_secrets_b64.append(base64.b64encode(secret).decode())
+        cfg.write(config_path)
+        cloudstore.add_field(conn, fid, args.name, now)
+        staff_plain, staff_digest = cloudauth.new_token()
+        gw_plain, gw_digest = cloudauth.new_token()
+        cloudstore.set_staff_token(conn, fid, staff_digest, now)
+        cloudstore.set_gateway_sync_token(conn, fid, gw_digest)
+        out = {
+            "field_id_hex": fid, "name": args.name, "status": "created",
+            "staff_invite_token": staff_plain, "gateway_sync_token": gw_plain,
+            "note": "SHOWN ONCE — store securely; only digests are persisted. "
+                    "The 32-byte field secret was appended to the config "
+                    "(field_secrets_b64), permission 600, never committed.",
+        }
+        if args.base_url:
+            b64s = base64.urlsafe_b64encode(secret).rstrip(b"=").decode()
+            name_q = urllib.parse.quote(args.name)
+            base_q = urllib.parse.quote(args.base_url)
+            member_qr = f"IGNI1:{b64s}:{name_q}:{base_q}"
+            out["member_qr"] = member_qr
+            out["staff_qr"] = f"{member_qr}:{urllib.parse.quote(staff_plain)}"
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.command == "owner-add":
+        if cloudstore.get_field(conn, args.field) is None:
+            raise SystemExit(f"unknown field {args.field}; run field-add first")
+        pw = getpass.getpass("New password: ")
+        pw2 = getpass.getpass("Repeat password: ")
+        if pw != pw2 or not pw:
+            raise SystemExit("passwords did not match / empty")
+        cloudstore.upsert_account(conn, args.username,
+                                  cloudauth.hash_password(
+                                      pw, iterations=cfg.pbkdf2_iterations), now)
+        cloudstore.add_binding(conn, args.username, args.field, args.role)
+        print(json.dumps({"username": args.username, "field": args.field,
+                          "role": args.role, "note": "account hashed with "
+                          f"PBKDF2 (iterations={cfg.pbkdf2_iterations})"},
+                         indent=2))
+        return 0
+
+    if args.command == "owner-remove":
+        cloudstore.remove_binding(conn, args.username, args.field)
+        print(json.dumps({"removed_binding": {"username": args.username,
+                          "field": args.field}}, indent=2))
+        return 0
+
+    if args.command == "staff-token-rotate":
+        if cloudstore.get_field(conn, args.field) is None:
+            raise SystemExit(f"unknown field {args.field}")
+        plain, digest = cloudauth.new_token()
+        cloudstore.set_staff_token(conn, args.field, digest, now)
+        print(json.dumps({"field": args.field, "staff_invite_token": plain,
+                          "rotated_ms": now, "note": "SHOWN ONCE; old staff QRs "
+                          "stop granting roster-staff immediately."}, indent=2))
+        return 0
+
+    raise SystemExit(f"unknown cloud command {args.command}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="IgniRelay gateway (real frames).")
     parser.add_argument("--db", default=None, help="override config db_path")
@@ -134,8 +225,30 @@ def main() -> int:
     sub.add_parser("list")
     sub.add_parser("demo")
 
+    # E3 cloud provisioning (cloud_api_v1.md §4.1 / §7.4 / §6.3).
+    fa = sub.add_parser("field-add")
+    fa.add_argument("--name", required=True)
+    fa.add_argument("--base-url", default=None,
+                    help="https cloud base for the QR payloads (optional)")
+
+    oa = sub.add_parser("owner-add")
+    oa.add_argument("--username", required=True)
+    oa.add_argument("--field", required=True, help="field_id_hex")
+    oa.add_argument("--role", choices=["owner", "staff"], default="owner")
+
+    orm = sub.add_parser("owner-remove")
+    orm.add_argument("--username", required=True)
+    orm.add_argument("--field", required=True)
+
+    st = sub.add_parser("staff-token-rotate")
+    st.add_argument("--field", required=True, help="field_id_hex")
+
     args = parser.parse_args()
     config_path = Path(args.config)
+
+    if args.command in ("field-add", "owner-add", "owner-remove",
+                        "staff-token-rotate"):
+        return _cloud_command(args, config_path)
 
     if args.command == "config-init":
         if config_path.exists():

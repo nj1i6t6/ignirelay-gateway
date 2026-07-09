@@ -1,4 +1,5 @@
 {
+  "deployment_form": "lan",
   "field_secrets_b64": [],
   "admin_token": "",
   "db_path": "data/gateway.sqlite",

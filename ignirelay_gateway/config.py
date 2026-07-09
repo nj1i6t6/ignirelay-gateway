@@ -40,6 +40,20 @@ DEFAULT_NODE_STALE_FACTOR = 3                  # stale after 3x interval (15 min
 DEFAULT_EVENTS_LIMIT = 100                     # /api/events default limit
 DEFAULT_EVENTS_MAX_LIMIT = 500                 # /api/events hard cap (master plan)
 
+# E3 (cloud form). `deployment_form` selects LAN (default, C1 /api/*) vs cloud
+# (/api/v1/*, multi-field) from ONE codebase (cloud_api_v1.md §2). The rate-limit
+# / auth tuning keys are the cloud_api_v1.md §11 + §7.1 defaults; additive, so a
+# LAN gateway_config.json keeps working unchanged.
+DEFAULT_DEPLOYMENT_FORM = "lan"                # "lan" | "cloud"
+DEFAULT_PBKDF2_ITERATIONS = 600_000            # §7.1 (>= 600000)
+_RL_DEFAULTS = {
+    "ingest_ip_burst": 30, "ingest_ip_per_min": 10,
+    "ingest_field_burst": 300, "ingest_field_per_min": 100,
+    "join_ip_burst": 10, "join_ip_per_min": 3,
+    "login_fail_window_s": 900, "login_fail_max": 5,
+    "bundle_ip_per_min": 12, "session_lifetime_s": 86_400,
+}
+
 
 @dataclass
 class GatewayConfig:
@@ -51,6 +65,10 @@ class GatewayConfig:
     node_stale_factor: int = DEFAULT_NODE_STALE_FACTOR
     events_default_limit: int = DEFAULT_EVENTS_LIMIT
     events_max_limit: int = DEFAULT_EVENTS_MAX_LIMIT
+    # E3 cloud form (additive; LAN defaults preserve C2 behavior).
+    deployment_form: str = DEFAULT_DEPLOYMENT_FORM
+    pbkdf2_iterations: int = DEFAULT_PBKDF2_ITERATIONS
+    rate_limits: dict = field(default_factory=lambda: dict(_RL_DEFAULTS))
 
     # -- (de)serialization -----------------------------------------------------
     @classmethod
@@ -67,6 +85,12 @@ class GatewayConfig:
                 "events_default_limit", DEFAULT_EVENTS_LIMIT)),
             events_max_limit=int(raw.get(
                 "events_max_limit", DEFAULT_EVENTS_MAX_LIMIT)),
+            deployment_form=str(raw.get("deployment_form",
+                                        DEFAULT_DEPLOYMENT_FORM)),
+            pbkdf2_iterations=int(raw.get("pbkdf2_iterations",
+                                          DEFAULT_PBKDF2_ITERATIONS)),
+            rate_limits={**_RL_DEFAULTS,
+                         **{k: int(raw[k]) for k in _RL_DEFAULTS if k in raw}},
         )
 
     @classmethod
@@ -82,7 +106,27 @@ class GatewayConfig:
             "node_stale_factor": self.node_stale_factor,
             "events_default_limit": self.events_default_limit,
             "events_max_limit": self.events_max_limit,
+            "deployment_form": self.deployment_form,
+            "pbkdf2_iterations": self.pbkdf2_iterations,
+            **self.rate_limits,
         }
+
+    def is_cloud(self) -> bool:
+        return self.deployment_form == "cloud"
+
+    def field_verifiers(self) -> dict[str, bytes]:
+        """field_id_hex → field_mac_key for every configured secret (cloud §8.1).
+
+        Derived on demand from the config secrets; never stored. The DB `fields`
+        table carries status/metadata keyed by the same field_id_hex.
+        """
+        from . import keys as _keys
+        out: dict[str, bytes] = {}
+        for b64 in self.field_secrets_b64:
+            secret = base64.b64decode(b64)
+            fid = _keys.derive_field_id(secret).hex()
+            out[fid] = _keys.derive_field_mac_key(secret)
+        return out
 
     def write(self, path: Path) -> None:
         Path(path).write_text(

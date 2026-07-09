@@ -29,13 +29,19 @@ from .wire import LoraField
 
 DEFAULT_DB = Path("data/gateway.sqlite")
 
-# events columns added by B4 (decoded from the §5 compact payload).
+# events columns added by B4 (decoded from the §5 compact payload) and E3 (cloud
+# form: per-field scoping + provenance + raw envelope audit — additive, NULL on
+# LAN rows so the C1 read shape and every LAN query are byte-identical).
 _EVENTS_NEW_COLUMNS = {
     "anon8": "TEXT",
     "safety_state": "INTEGER",
     "lat_1e7": "INTEGER",
     "lng_1e7": "INTEGER",
     "acc_m": "INTEGER",
+    # E3 cloud form (cloud_api_v1.md §8.1 storage). LAN ingest never sets these.
+    "field_id_hex": "TEXT",
+    "origin": "TEXT",             # 'envelope' | 'gateway' (cloud); NULL on LAN
+    "raw_envelope_hex": "TEXT",   # accepted envelope bytes (hex), audit
 }
 
 _EVENT_COLUMNS = [

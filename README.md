@@ -63,6 +63,28 @@ uvicorn ignirelay_gateway.api:app --host 0.0.0.0 --port 8088
   records to an additive local `sos_acks` audit table (never on wire).
 - All timestamps are epoch ms; coordinates are `lat_1e7`/`lng_1e7` integers.
 
+## Cloud form (E3)
+
+The **same** codebase serves a multi-field cloud API (`/api/v1/*`) when
+`"deployment_form": "cloud"` is set in the config (cloud_api_v1.md §2, rev
+`cloud-api-v1-1`). Fields/owners are provisioned via CLI (commercial onboarding),
+then the same uvicorn command runs it:
+
+```powershell
+python -m ignirelay_gateway.cli --config cloud_config.json field-add --name "Depot A"
+python -m ignirelay_gateway.cli --config cloud_config.json owner-add --username alice --field <fid> --role owner
+uvicorn ignirelay_gateway.api:app --host 127.0.0.1 --port 8088
+```
+
+- Ingest (`POST /api/v1/ingest`) verifies **EventEnvelope v3** with the VENDORED
+  `envelope`/`keys` modules — the SAME verification the App dispatcher + B2
+  reference use (pinned to the frozen corpus by `tests/test_envelope_conformance.py`);
+  it is NOT a second implementation.
+- Owner/staff use session-cookie login; members join with a `join_mac` proof and
+  receive a `member_token`. Read twins are the C1 endpoints scoped per field.
+- Contract: [`docs/specs/cloud_api_v1.md`](docs/specs/cloud_api_v1.md).
+  Deployment (VPS/TLS/systemd): [`docs/DEPLOY_CLOUD.md`](docs/DEPLOY_CLOUD.md).
+
 ## Run tests
 
 ```powershell

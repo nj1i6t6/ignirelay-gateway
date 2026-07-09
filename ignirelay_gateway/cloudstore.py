@@ -1,0 +1,377 @@
+"""Multi-field data layer for the cloud form (E3, cloud_api_v1.md).
+
+Additive to the B4 store: the cloud tables (`fields`, `owner_accounts`,
+`account_bindings`, `sessions`, `staff_tokens`, `gateway_sync_tokens`, `roster`)
+live alongside `events`/`event_routes`/`packet_logs`, which gain the additive
+`field_id_hex`/`origin`/`raw_envelope_hex` columns (db.py). Field secrets are NOT
+stored here — they live in the gitignored config file (§4.1); this layer stores
+only public/metadata + token DIGESTS.
+
+Read twins reuse the C1 `apistore` query functions with the additive
+`field_id_hex` scope, so §9 is C1-verbatim behavior on one field's rows.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any, Optional
+
+from . import apistore, cloud_ingest, db
+from .cloud_ingest import Canonical
+
+VALID_STATUSES = ("created", "active", "closed", "archived")
+_LEGAL_TRANSITIONS = {
+    ("created", "active"), ("active", "closed"),
+    ("closed", "active"), ("closed", "archived"),
+}
+
+
+# ── schema ───────────────────────────────────────────────────────────────────
+def init_cloud_schema(conn: sqlite3.Connection) -> None:
+    """Create the cloud tables + add the field dimension to sos_acks. Idempotent;
+    touches no B4 verification path."""
+    db.init_db(conn)                 # events/routes/packets + B4/E3 columns
+    apistore.ensure_sos_acks(conn)   # C2 audit table
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS fields (
+            field_id_hex TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            peer_visibility TEXT NOT NULL DEFAULT 'all',
+            created_ms INTEGER NOT NULL,
+            status_changed_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS owner_accounts (
+            username TEXT PRIMARY KEY,
+            pw_hash TEXT NOT NULL,
+            created_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS account_bindings (
+            username TEXT NOT NULL,
+            field_id_hex TEXT NOT NULL,
+            role TEXT NOT NULL,
+            PRIMARY KEY (username, field_id_hex)
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            created_ms INTEGER NOT NULL,
+            expires_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS staff_tokens (
+            field_id_hex TEXT PRIMARY KEY,
+            token_sha256 TEXT NOT NULL,
+            rotated_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS gateway_sync_tokens (
+            field_id_hex TEXT PRIMARY KEY,
+            token_sha256 TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS roster (
+            field_id_hex TEXT NOT NULL,
+            author_pubkey_hex TEXT NOT NULL,
+            anon8 TEXT,
+            role TEXT NOT NULL,
+            joined_ms INTEGER NOT NULL,
+            note TEXT,
+            member_token_sha256 TEXT NOT NULL,
+            PRIMARY KEY (field_id_hex, author_pubkey_hex)
+        );
+        """
+    )
+    # sos_acks: add the field dimension (§9 delta 4). Additive; LAN acks NULL.
+    have = {r[1] for r in conn.execute("PRAGMA table_info(sos_acks)")}
+    if "field_id_hex" not in have:
+        conn.execute("ALTER TABLE sos_acks ADD COLUMN field_id_hex TEXT")
+    conn.commit()
+
+
+# ── fields ───────────────────────────────────────────────────────────────────
+def add_field(conn: sqlite3.Connection, field_id_hex: str, name: str,
+              now_ms: int) -> None:
+    conn.execute(
+        "INSERT INTO fields (field_id_hex, name, status, peer_visibility, "
+        "created_ms, status_changed_ms) VALUES (?, ?, 'created', 'all', ?, ?)",
+        (field_id_hex, name, now_ms, now_ms),
+    )
+    conn.commit()
+
+
+def get_field(conn: sqlite3.Connection, field_id_hex: str) -> Optional[dict]:
+    r = conn.execute("SELECT * FROM fields WHERE field_id_hex = ?",
+                     (field_id_hex,)).fetchone()
+    return dict(r) if r else None
+
+
+def list_fields(conn: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM fields ORDER BY created_ms ASC, field_id_hex ASC")]
+
+
+def set_field_status(conn: sqlite3.Connection, field_id_hex: str, new: str,
+                     now_ms: int) -> Optional[str]:
+    """Apply an owner status transition (§4). Returns None on success, or an
+    error code ('not_found' | 'invalid_transition')."""
+    row = get_field(conn, field_id_hex)
+    if row is None:
+        return "not_found"
+    cur = row["status"]
+    if new == cur:
+        return None
+    if (cur, new) not in _LEGAL_TRANSITIONS:
+        return "invalid_transition"
+    conn.execute(
+        "UPDATE fields SET status = ?, status_changed_ms = ? WHERE field_id_hex = ?",
+        (new, now_ms, field_id_hex),
+    )
+    conn.commit()
+    return None
+
+
+def set_peer_visibility(conn: sqlite3.Connection, field_id_hex: str,
+                        value: str) -> None:
+    conn.execute("UPDATE fields SET peer_visibility = ? WHERE field_id_hex = ?",
+                 (value, field_id_hex))
+    conn.commit()
+
+
+# ── accounts / bindings / sessions ───────────────────────────────────────────
+def upsert_account(conn: sqlite3.Connection, username: str, pw_hash: str,
+                   now_ms: int) -> None:
+    conn.execute(
+        "INSERT INTO owner_accounts (username, pw_hash, created_ms) "
+        "VALUES (?, ?, ?) ON CONFLICT(username) DO UPDATE SET pw_hash = excluded.pw_hash",
+        (username, pw_hash, now_ms),
+    )
+    conn.commit()
+
+
+def account_hash(conn: sqlite3.Connection, username: str) -> Optional[str]:
+    r = conn.execute("SELECT pw_hash FROM owner_accounts WHERE username = ?",
+                     (username,)).fetchone()
+    return r["pw_hash"] if r else None
+
+
+def add_binding(conn: sqlite3.Connection, username: str, field_id_hex: str,
+                role: str) -> None:
+    conn.execute(
+        "INSERT INTO account_bindings (username, field_id_hex, role) VALUES (?, ?, ?) "
+        "ON CONFLICT(username, field_id_hex) DO UPDATE SET role = excluded.role",
+        (username, field_id_hex, role),
+    )
+    conn.commit()
+
+
+def remove_binding(conn: sqlite3.Connection, username: str,
+                   field_id_hex: str) -> None:
+    conn.execute("DELETE FROM account_bindings WHERE username = ? AND "
+                 "field_id_hex = ?", (username, field_id_hex))
+    conn.commit()
+
+
+def bindings_for(conn: sqlite3.Connection, username: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT b.field_id_hex, b.role, f.name, f.status FROM account_bindings b "
+        "LEFT JOIN fields f ON f.field_id_hex = b.field_id_hex "
+        "WHERE b.username = ? ORDER BY b.field_id_hex ASC", (username,))
+    return [dict(r) for r in rows]
+
+
+def role_for(conn: sqlite3.Connection, username: str,
+             field_id_hex: str) -> Optional[str]:
+    r = conn.execute(
+        "SELECT role FROM account_bindings WHERE username = ? AND field_id_hex = ?",
+        (username, field_id_hex)).fetchone()
+    return r["role"] if r else None
+
+
+def create_session(conn: sqlite3.Connection, session_id: str, username: str,
+                   now_ms: int, lifetime_s: int) -> None:
+    conn.execute(
+        "INSERT INTO sessions (session_id, username, created_ms, expires_ms) "
+        "VALUES (?, ?, ?, ?)",
+        (session_id, username, now_ms, now_ms + lifetime_s * 1000),
+    )
+    conn.commit()
+
+
+def session_user(conn: sqlite3.Connection, session_id: str,
+                 now_ms: int) -> Optional[str]:
+    r = conn.execute(
+        "SELECT username, expires_ms FROM sessions WHERE session_id = ?",
+        (session_id,)).fetchone()
+    if r is None:
+        return None
+    if r["expires_ms"] <= now_ms:
+        conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        conn.commit()
+        return None
+    return r["username"]
+
+
+def delete_session(conn: sqlite3.Connection, session_id: str) -> None:
+    conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+    conn.commit()
+
+
+# ── tokens ───────────────────────────────────────────────────────────────────
+def set_staff_token(conn: sqlite3.Connection, field_id_hex: str, digest: str,
+                    now_ms: int) -> None:
+    conn.execute(
+        "INSERT INTO staff_tokens (field_id_hex, token_sha256, rotated_ms) "
+        "VALUES (?, ?, ?) ON CONFLICT(field_id_hex) DO UPDATE SET "
+        "token_sha256 = excluded.token_sha256, rotated_ms = excluded.rotated_ms",
+        (field_id_hex, digest, now_ms),
+    )
+    conn.commit()
+
+
+def staff_token_digest(conn: sqlite3.Connection,
+                       field_id_hex: str) -> Optional[str]:
+    r = conn.execute("SELECT token_sha256 FROM staff_tokens WHERE field_id_hex = ?",
+                     (field_id_hex,)).fetchone()
+    return r["token_sha256"] if r else None
+
+
+def set_gateway_sync_token(conn: sqlite3.Connection, field_id_hex: str,
+                           digest: str) -> None:
+    conn.execute(
+        "INSERT INTO gateway_sync_tokens (field_id_hex, token_sha256) VALUES (?, ?) "
+        "ON CONFLICT(field_id_hex) DO UPDATE SET token_sha256 = excluded.token_sha256",
+        (field_id_hex, digest),
+    )
+    conn.commit()
+
+
+# ── roster / join ────────────────────────────────────────────────────────────
+def roster_row(conn: sqlite3.Connection, field_id_hex: str,
+               author_pubkey_hex: str) -> Optional[dict]:
+    r = conn.execute(
+        "SELECT * FROM roster WHERE field_id_hex = ? AND author_pubkey_hex = ?",
+        (field_id_hex, author_pubkey_hex)).fetchone()
+    return dict(r) if r else None
+
+
+def upsert_roster(conn: sqlite3.Connection, field_id_hex: str,
+                  author_pubkey_hex: str, anon8: str, role: str, joined_ms: int,
+                  member_token_digest: str) -> None:
+    """Join upsert (§6.1). Re-join never downgrades an existing staff row and
+    always rotates the member_token (previous digest overwritten)."""
+    existing = roster_row(conn, field_id_hex, author_pubkey_hex)
+    if existing is not None and existing["role"] == "staff":
+        role = "staff"  # never downgrade
+    conn.execute(
+        "INSERT INTO roster (field_id_hex, author_pubkey_hex, anon8, role, "
+        "joined_ms, note, member_token_sha256) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(field_id_hex, author_pubkey_hex) DO UPDATE SET "
+        "anon8 = excluded.anon8, role = excluded.role, "
+        "member_token_sha256 = excluded.member_token_sha256",
+        (field_id_hex, author_pubkey_hex, anon8, role, joined_ms,
+         existing["note"] if existing else None, member_token_digest),
+    )
+    conn.commit()
+
+
+def list_roster(conn: sqlite3.Connection, field_id_hex: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT anon8, role, joined_ms, note FROM roster WHERE field_id_hex = ? "
+        "ORDER BY joined_ms ASC, anon8 ASC", (field_id_hex,))
+    return [dict(r) for r in rows]
+
+
+def update_roster_entry(conn: sqlite3.Connection, field_id_hex: str, anon8: str,
+                        role: Optional[str], note: Optional[str],
+                        set_note: bool) -> bool:
+    """PATCH one roster row by anon8 (§6.2, owner). Returns False if not found."""
+    row = conn.execute(
+        "SELECT author_pubkey_hex FROM roster WHERE field_id_hex = ? AND anon8 = ?",
+        (field_id_hex, anon8)).fetchone()
+    if row is None:
+        return False
+    if role is not None:
+        conn.execute("UPDATE roster SET role = ? WHERE field_id_hex = ? AND "
+                     "anon8 = ?", (role, field_id_hex, anon8))
+    if set_note:
+        conn.execute("UPDATE roster SET note = ? WHERE field_id_hex = ? AND "
+                     "anon8 = ?", (note, field_id_hex, anon8))
+    conn.commit()
+    return True
+
+
+# ── envelope ingest storage (§8.1 check 12: dedupe/store per field) ───────────
+def store_envelope(conn: sqlite3.Connection, field_id_hex: str, env, canonical:
+                   Canonical, raw_hex: str, seen_iso: str) -> tuple[str, str]:
+    """Check 12: canonical dedupe/store for `event_id` within this field.
+    Returns (status, event_id) where status is 'accepted' | 'duplicate'."""
+    event_id = env.envelope_id.hex()
+    source_node = env.last_relay_id or ("author-" + env.author_key[:8].hex())
+    exists = conn.execute(
+        "SELECT 1 FROM events WHERE event_id = ? AND field_id_hex = ?",
+        (event_id, field_id_hex)).fetchone()
+    import json
+    if exists:
+        conn.execute(
+            "UPDATE events SET last_seen_at = ?, last_hop_node_id = ? "
+            "WHERE event_id = ? AND field_id_hex = ?",
+            (seen_iso, source_node, event_id, field_id_hex))
+        _route(conn, event_id, seen_iso, source_node, "dedupe", "event-id-seen")
+        conn.commit()
+        return "duplicate", event_id
+    conn.execute(
+        """
+        INSERT INTO events (
+            event_id, event_type, priority, first_seen_at, last_seen_at,
+            source_node_id, last_hop_node_id, expires_at_ms, replay_epoch,
+            payload_json, anon8, safety_state, lat_1e7, lng_1e7, acc_m,
+            field_id_hex, origin, raw_envelope_hex
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'envelope', ?)
+        """,
+        (event_id, canonical.event_type, canonical.priority, seen_iso, seen_iso,
+         source_node, source_node, env.expires_at_hlc.ms or None, None,
+         json.dumps(canonical.payload, sort_keys=True), canonical.anon8,
+         canonical.safety_state, canonical.lat_1e7, canonical.lng_1e7,
+         canonical.acc_m, field_id_hex, raw_hex),
+    )
+    _route(conn, event_id, seen_iso, source_node, "store", "canonical-event")
+    conn.execute(
+        """
+        INSERT INTO packet_logs (
+            event_id, packet_seq, received_at, src, dst, last_hop_node_id,
+            priority, ttl, security_check_status, security_check_reason,
+            raw_frame_hex, action, reason
+        ) VALUES (?, 0, ?, ?, 'Cloud', ?, ?, 0, 'ok', 'accepted', ?, 'store',
+                  'canonical-event')
+        """,
+        (event_id, seen_iso, source_node, source_node, canonical.priority,
+         raw_hex),
+    )
+    conn.commit()
+    return "accepted", event_id
+
+
+def _route(conn: sqlite3.Connection, event_id: str, seen_iso: str,
+           source_node: str, action: str, reason: str) -> None:
+    conn.execute(
+        "INSERT INTO event_routes (event_id, seen_at, src, dst, hop_node_id, "
+        "packet_seq, action, reason) VALUES (?, ?, ?, 'Cloud', ?, 0, ?, ?)",
+        (event_id, seen_iso, source_node, source_node, action, reason),
+    )
+
+
+# ── field-scoped ack (§9 delta 4) ────────────────────────────────────────────
+def insert_sos_ack(conn: sqlite3.Connection, field_id_hex: str, event_id: str,
+                   note: Optional[str]) -> tuple[int, str]:
+    acked_at = db.now_iso()
+    cur = conn.execute(
+        "INSERT INTO sos_acks (event_id, acked_at, note, field_id_hex) "
+        "VALUES (?, ?, ?, ?)", (event_id, acked_at, note, field_id_hex))
+    conn.commit()
+    return int(cur.lastrowid), acked_at
+
+
+def sos_event_exists(conn: sqlite3.Connection, field_id_hex: str,
+                     event_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM events WHERE event_id = ? AND field_id_hex = ? AND "
+        "event_type = 'SOS'", (event_id, field_id_hex)).fetchone() is not None

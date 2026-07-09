@@ -98,16 +98,27 @@ def is_valid_priority(value: str) -> bool:
     return value in _VALID_PRIORITIES or bool(_PRIO_FALLBACK.fullmatch(value))
 
 
+# ── field scoping (E3 cloud twins — additive; None = LAN, no scoping) ─────────
+def _field_clause(field_id_hex: Optional[str]) -> tuple[str, list]:
+    """Extra WHERE fragment scoping a query to one field. Empty for LAN (None),
+    so every LAN query is byte-identical to C1."""
+    if field_id_hex is None:
+        return "", []
+    return "field_id_hex = ?", [field_id_hex]
+
+
 # ── events ───────────────────────────────────────────────────────────────────
 def filtered_events(conn: sqlite3.Connection, *, type_: Optional[str] = None,
                     priority: Optional[str] = None,
                     since_ms: Optional[int] = None,
-                    order: str = "desc") -> list[dict[str, Any]]:
+                    order: str = "desc",
+                    field_id_hex: Optional[str] = None) -> list[dict[str, Any]]:
     """All events matching type/priority/since_ms, ordered by first_seen.
 
     `order="desc"` (newest first, /api/events default) or `"asc"` (export,
     chronological). `since_ms` is applied in Python (last_seen_ms > since_ms)
     because B4 stores time as ISO text, not a comparable ms integer (§3.1/§10.1).
+    `field_id_hex` scopes to one field (E3 cloud twin); None = LAN, no scoping.
     """
     where, params = [], []
     if type_ is not None:
@@ -116,6 +127,10 @@ def filtered_events(conn: sqlite3.Connection, *, type_: Optional[str] = None,
     if priority is not None:
         where.append("priority = ?")
         params.append(priority)
+    fclause, fparams = _field_clause(field_id_hex)
+    if fclause:
+        where.append(fclause)
+        params.extend(fparams)
     order_sql = "ASC" if order == "asc" else "DESC"
     sql = f"SELECT {_EVENT_COLS} FROM events"
     if where:
@@ -127,12 +142,15 @@ def filtered_events(conn: sqlite3.Connection, *, type_: Optional[str] = None,
     return objs
 
 
-def event_detail(conn: sqlite3.Connection,
-                 event_id: str) -> Optional[dict[str, Any]]:
-    """Event + routes[] + packets[] (API_V1.md §8.3), or None if unknown."""
-    row = conn.execute(
-        f"SELECT {_EVENT_COLS} FROM events WHERE event_id = ?", (event_id,)
-    ).fetchone()
+def event_detail(conn: sqlite3.Connection, event_id: str,
+                 field_id_hex: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Event + routes[] + packets[] (API_V1.md §8.3), or None if unknown.
+    `field_id_hex` scopes to one field (E3 cloud twin); None = LAN."""
+    fclause, fparams = _field_clause(field_id_hex)
+    sql = f"SELECT {_EVENT_COLS} FROM events WHERE event_id = ?"
+    if fclause:
+        sql += f" AND {fclause}"
+    row = conn.execute(sql, (event_id, *fparams)).fetchone()
     if row is None:
         return None
     routes = [
@@ -172,11 +190,14 @@ def event_detail(conn: sqlite3.Connection,
 
 
 # ── SOS active (LWW by gateway receive time — API_V1.md §8.4 / §10.2) ─────────
-def sos_active(conn: sqlite3.Connection, now_ms: int) -> list[dict[str, Any]]:
+def sos_active(conn: sqlite3.Connection, now_ms: int,
+               field_id_hex: Optional[str] = None) -> list[dict[str, Any]]:
+    fclause, fparams = _field_clause(field_id_hex)
+    extra = f" AND {fclause}" if fclause else ""
     rows = conn.execute(
         f"SELECT {_EVENT_COLS} FROM events "
-        "WHERE event_type = 'SOS' AND anon8 IS NOT NULL "
-        "ORDER BY first_seen_at ASC, event_id ASC"
+        f"WHERE event_type = 'SOS' AND anon8 IS NOT NULL{extra} "
+        "ORDER BY first_seen_at ASC, event_id ASC", fparams
     )
     latest: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -211,11 +232,14 @@ def sos_active(conn: sqlite3.Connection, now_ms: int) -> list[dict[str, Any]]:
 # stable hex ordering the rest of the API uses. The same tuple key resolves the
 # battery (latest PRESENCE) and location (latest located event) sub-picks so the
 # whole row is deterministic.
-def presence(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def presence(conn: sqlite3.Connection,
+             field_id_hex: Optional[str] = None) -> list[dict[str, Any]]:
+    fclause, fparams = _field_clause(field_id_hex)
+    extra = f" AND {fclause}" if fclause else ""
     rows = conn.execute(
         "SELECT event_id, event_type, last_seen_at, source_node_id, anon8, "
         "lat_1e7, lng_1e7, acc_m, payload_json FROM events "
-        "WHERE anon8 IS NOT NULL"
+        f"WHERE anon8 IS NOT NULL{extra}", fparams
     )
     agg: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -248,10 +272,13 @@ def presence(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 # ── nodes (API_V1.md §8.7) ───────────────────────────────────────────────────
 def nodes(conn: sqlite3.Connection, now_ms: int, *,
-          heartbeat_interval_ms: int, stale_factor: int) -> list[dict[str, Any]]:
+          heartbeat_interval_ms: int, stale_factor: int,
+          field_id_hex: Optional[str] = None) -> list[dict[str, Any]]:
+    fclause, fparams = _field_clause(field_id_hex)
+    extra = f" AND {fclause}" if fclause else ""
     rows = conn.execute(
         "SELECT event_id, source_node_id, last_seen_at, payload_json FROM events "
-        "WHERE event_type = 'HEARTBEAT'"
+        f"WHERE event_type = 'HEARTBEAT'{extra}", fparams
     )
     # latest HEARTBEAT per node by (last_seen_ms, event_id): equal timestamps
     # break ties on event_id deterministically (API_V1.md §8.7), larger wins.

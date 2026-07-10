@@ -53,6 +53,17 @@ def add_owner(cfg: GatewayConfig, username: str, fid: str, role: str = "owner",
     conn.close()
 
 
+def set_gateway_sync_token(cfg: GatewayConfig, fid: str) -> str:
+    """Provision a per-field gateway_sync_token on the cloud DB (E5 §8.2). Only
+    the SHA-256 digest is stored; returns the plaintext once (as `field-add`
+    would print it)."""
+    plain, digest = cloudauth.new_token()
+    conn = db.connect(Path(cfg.db_path))
+    cloudstore.set_gateway_sync_token(conn, fid, digest)
+    conn.close()
+    return plain
+
+
 def login(client, username: str,
           password: str = "correct horse battery staple") -> str:
     """Return the session id (extracted so Secure cookies work over http)."""

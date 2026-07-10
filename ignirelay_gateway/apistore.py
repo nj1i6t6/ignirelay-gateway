@@ -54,6 +54,13 @@ def iso_to_ms(value: str) -> int:
     return round(dt.timestamp() * 1000)
 
 
+def ms_to_iso(ms: int) -> str:
+    """Epoch ms → ISO-8601 UTC text (inverse of iso_to_ms). Used when a store
+    receives an already-epoch-ms record (E5 gateway-sync) and must persist it in
+    the same ISO column the B4 LoRa path writes. Round-trips with iso_to_ms."""
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
+
+
 def _payload(payload_json: str) -> dict:
     try:
         out = json.loads(payload_json)

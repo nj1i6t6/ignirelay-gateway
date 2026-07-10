@@ -22,11 +22,15 @@ import argparse
 import base64
 import getpass
 import json
+import logging
 import secrets
+import signal
+import threading
 import time
 import urllib.parse
 from collections import Counter
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import cloudauth, cloudstore, keys
 from .config import DEFAULT_CONFIG_PATH, GatewayConfig, init_config
@@ -199,6 +203,92 @@ def _cloud_dispatch(args, config_path: Path, cfg, conn, now: int) -> int:
     raise SystemExit(f"unknown cloud command {args.command}")
 
 
+def _is_loopback(base_url: str) -> bool:
+    host = (urlparse(base_url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _cloud_sync_command(args, config_path: Path) -> int:
+    """`cloud-sync --once | --follow` (E5): push this gateway's B4-verified
+    events up to the cloud field service (cloud_api_v1.md §8.2). Upload-only.
+
+    The `gateway_sync_token` is read from the mode-600 config or the
+    IGNIRELAY_GATEWAY_SYNC_TOKEN env var — never a CLI argument, never printed.
+    """
+    from . import cloudsync
+    cfg = _load_config(config_path)
+    base_url = cfg.cloud_base_url.rstrip("/")
+    fid = cfg.cloud_field_id_hex
+    token = cfg.resolved_sync_token()
+    missing = [name for name, val in (("cloud_base_url", base_url),
+                                      ("cloud_field_id_hex", fid),
+                                      ("gateway_sync_token", token)) if not val]
+    if missing:
+        raise SystemExit(
+            "cloud-sync is not configured: missing " + ", ".join(missing) +
+            ". Set them in the mode-600 config (see deploy/cloud_config.json."
+            "example); the token may also come from IGNIRELAY_GATEWAY_SYNC_TOKEN.")
+    if not (base_url.startswith("https://") or _is_loopback(base_url)):
+        raise SystemExit(f"cloud_base_url must be https:// for a real cloud "
+                         f"target (got scheme of {base_url!r}).")
+
+    batch = cfg.clamped_sync_batch_size(args.batch_size)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    conn = connect(_db_path(args, cfg))
+    init_db(conn)
+    transport = cloudsync.build_http_transport(base_url)
+    client = cloudsync.CloudSyncClient(
+        conn, base_url=base_url, field_id_hex=fid, token=token,
+        transport=transport, batch_size=batch,
+        interval_s=cfg.cloud_sync_interval_s)
+
+    try:
+        if args.follow:
+            stop = threading.Event()
+
+            def _on_signal(_signum, _frame):  # noqa: ANN001
+                stop.set()
+
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    signal.signal(sig, _on_signal)
+                except (ValueError, OSError):
+                    pass  # not the main thread / signal unsupported here
+            print(json.dumps({"cloud_sync": "follow", "field_id_hex": fid,
+                              "base_url": base_url, "batch_size": batch}),
+                  flush=True)
+            try:
+                client.run_follow(stop)
+            except KeyboardInterrupt:
+                stop.set()
+            print(json.dumps({"cloud_sync": "stopped"}), flush=True)
+            return 0
+
+        results = client.run_once()
+        last = results[-1] if results else None
+        summary = {
+            "cloud_sync": "once",
+            "field_id_hex": fid,
+            "batches": len(results),
+            "accepted": sum(r.accepted for r in results),
+            "duplicates": sum(r.duplicate for r in results),
+            "rejected": sum(r.rejected for r in results),
+            "cursor_after": last.cursor_after if last else
+                            cloudsync.read_cursor(conn, base_url, fid),
+            "outcome": last.outcome if last else "idle",
+        }
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        # Non-zero exit if we ended on anything other than a clean drain, so an
+        # operator / cron wrapper notices (the cursor is safely retained anyway).
+        return 0 if (last is None or last.outcome in ("ok", "idle")) else 1
+    finally:
+        conn.close()
+        try:
+            transport.close()
+        except Exception:  # noqa: BLE001 — best-effort cleanup
+            pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="IgniRelay gateway (real frames).")
     parser.add_argument("--db", default=None, help="override config db_path")
@@ -243,12 +333,26 @@ def main() -> int:
     st = sub.add_parser("staff-token-rotate")
     st.add_argument("--field", required=True, help="field_id_hex")
 
+    # E5 gateway → cloud sync (upload-only). Config supplies the cloud target +
+    # gateway_sync_token; --batch-size overrides the config (still clamped 1..100).
+    cs = sub.add_parser("cloud-sync")
+    cs_mode = cs.add_mutually_exclusive_group(required=True)
+    cs_mode.add_argument("--once", action="store_true",
+                         help="drain currently-eligible events once, then exit")
+    cs_mode.add_argument("--follow", action="store_true",
+                         help="run continuously (abortable background loop)")
+    cs.add_argument("--batch-size", type=int, default=None,
+                    help="events per request (forced into 1..100)")
+
     args = parser.parse_args()
     config_path = Path(args.config)
 
     if args.command in ("field-add", "owner-add", "owner-remove",
                         "staff-token-rotate"):
         return _cloud_command(args, config_path)
+
+    if args.command == "cloud-sync":
+        return _cloud_sync_command(args, config_path)
 
     if args.command == "config-init":
         if config_path.exists():

@@ -20,5 +20,12 @@
   "bundle_ip_per_min": 12,
   "session_lifetime_s": 86400,
 
-  "pbkdf2_iterations": 600000
+  "pbkdf2_iterations": 600000,
+
+  "__comment_cloud_sync": "E5 on-site gateway -> cloud uplink. Set these on an on-site (LAN-form) gateway with internet backhaul to push its B4-verified events up to the cloud field service. gateway_sync_token is the per-field secret printed once by cloud `field-add`; keep the REAL value only in the mode-600 config or the IGNIRELAY_GATEWAY_SYNC_TOKEN env var (never in the repo, never in a log). Leave blank to disable cloud-sync.",
+  "cloud_base_url": "",
+  "cloud_field_id_hex": "",
+  "gateway_sync_token": "",
+  "cloud_sync_batch_size": 100,
+  "cloud_sync_interval_s": 30
 }

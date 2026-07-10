@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,18 @@ from .wire import LoraField
 DEFAULT_CONFIG_PATH = Path("gateway_config.json")
 DEFAULT_DB_PATH = "data/gateway.sqlite"
 _ADMIN_TOKEN_BYTES = 32
+
+# E5 (gateway → cloud sync client). The on-site gateway pushes its own
+# B4-verified canonical events up to the cloud field service with the per-field
+# `gateway_sync_token` (cloud_api_v1.md §8.2). All additive with safe defaults —
+# an unset `cloud_base_url`/`cloud_field_id_hex`/`gateway_sync_token` means the
+# `cloud-sync` command is simply not configured (it refuses to run). The token
+# is a SECRET: it lives only in the gitignored, mode-600 config or the
+# `IGNIRELAY_GATEWAY_SYNC_TOKEN` env var; the repo ships only redacted examples.
+GATEWAY_SYNC_TOKEN_ENV = "IGNIRELAY_GATEWAY_SYNC_TOKEN"
+DEFAULT_CLOUD_SYNC_BATCH_SIZE = 100            # cloud_api_v1.md §8.2 (1..100)
+DEFAULT_CLOUD_SYNC_INTERVAL_S = 30.0           # follow-mode poll cadence
+CLOUD_SYNC_BATCH_MIN, CLOUD_SYNC_BATCH_MAX = 1, 100
 
 # C2 (API_V1.md §11) — operational tuning for the read API. Not wire contract,
 # not secrets. Defaults are applied when the key is absent from the config file,
@@ -69,6 +82,12 @@ class GatewayConfig:
     deployment_form: str = DEFAULT_DEPLOYMENT_FORM
     pbkdf2_iterations: int = DEFAULT_PBKDF2_ITERATIONS
     rate_limits: dict = field(default_factory=lambda: dict(_RL_DEFAULTS))
+    # E5 cloud-sync client (additive; empty = command not configured).
+    cloud_base_url: str = ""
+    cloud_field_id_hex: str = ""
+    gateway_sync_token: str = ""
+    cloud_sync_batch_size: int = DEFAULT_CLOUD_SYNC_BATCH_SIZE
+    cloud_sync_interval_s: float = DEFAULT_CLOUD_SYNC_INTERVAL_S
 
     # -- (de)serialization -----------------------------------------------------
     @classmethod
@@ -91,6 +110,13 @@ class GatewayConfig:
                                           DEFAULT_PBKDF2_ITERATIONS)),
             rate_limits={**_RL_DEFAULTS,
                          **{k: int(raw[k]) for k in _RL_DEFAULTS if k in raw}},
+            cloud_base_url=str(raw.get("cloud_base_url", "")),
+            cloud_field_id_hex=str(raw.get("cloud_field_id_hex", "")),
+            gateway_sync_token=str(raw.get("gateway_sync_token", "")),
+            cloud_sync_batch_size=int(raw.get(
+                "cloud_sync_batch_size", DEFAULT_CLOUD_SYNC_BATCH_SIZE)),
+            cloud_sync_interval_s=float(raw.get(
+                "cloud_sync_interval_s", DEFAULT_CLOUD_SYNC_INTERVAL_S)),
         )
 
     @classmethod
@@ -109,10 +135,28 @@ class GatewayConfig:
             "deployment_form": self.deployment_form,
             "pbkdf2_iterations": self.pbkdf2_iterations,
             **self.rate_limits,
+            "cloud_base_url": self.cloud_base_url,
+            "cloud_field_id_hex": self.cloud_field_id_hex,
+            "gateway_sync_token": self.gateway_sync_token,
+            "cloud_sync_batch_size": self.cloud_sync_batch_size,
+            "cloud_sync_interval_s": self.cloud_sync_interval_s,
         }
 
     def is_cloud(self) -> bool:
         return self.deployment_form == "cloud"
+
+    # -- E5 cloud-sync client resolution ---------------------------------------
+    def resolved_sync_token(self) -> str:
+        """The gateway_sync_token, env var winning over the config file. Read
+        ONLY from the mode-600 config or `IGNIRELAY_GATEWAY_SYNC_TOKEN` — never
+        hard-coded, never logged, never persisted to SQLite (cloud_api_v1.md
+        §12.3)."""
+        return os.environ.get(GATEWAY_SYNC_TOKEN_ENV, "") or self.gateway_sync_token
+
+    def clamped_sync_batch_size(self, override: int | None = None) -> int:
+        """Batch size forced into the cloud_api_v1.md §8.2 [1, 100] range."""
+        value = self.cloud_sync_batch_size if override is None else override
+        return max(CLOUD_SYNC_BATCH_MIN, min(CLOUD_SYNC_BATCH_MAX, int(value)))
 
     def field_verifiers(self) -> dict[str, bytes]:
         """field_id_hex → field_mac_key for every configured secret (cloud §8.1).

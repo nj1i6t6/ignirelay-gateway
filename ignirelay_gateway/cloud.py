@@ -152,6 +152,32 @@ def _require_member(request: Request, conn, fid: str) -> tuple[dict, dict]:
     return row, field
 
 
+def _require_gateway_sync(request: Request, conn, fid: str) -> dict:
+    """§8.2 auth: `Authorization: Bearer <gateway_sync_token>` for exactly {fid}.
+
+    Returns the field row. Every auth failure — missing/malformed token, a token
+    that is not this field's, a token for a *different* field, or an unknown/
+    malformed fid — answers a uniform `401` with no body distinction. This
+    mirrors the app-bundle member auth (`_require_member`) and honours the §8.2
+    "tokens are per-field; no cross-field oracle" rule: an attacker holding a
+    valid token for field X must not be able to tell (401 vs 404) whether some
+    other fid exists. (The spec lists 404 as an *allowed* response for an unknown
+    fid; the stronger no-oracle guarantee is chosen here.) The stored value is a
+    SHA-256 digest only; comparison is constant-time (`cloudauth.token_matches`)."""
+    if not _FID_RE.match(fid):
+        raise ApiError(401, "unauthorized")
+    token = _bearer_token(request)
+    if token is None:
+        raise ApiError(401, "unauthorized")
+    field = cloudstore.get_field(conn, fid)
+    if field is None:
+        raise ApiError(401, "unauthorized")            # no existence oracle
+    digest = cloudstore.gateway_sync_token_digest(conn, fid)
+    if digest is None or not cloudauth.token_matches(token, digest):
+        raise ApiError(401, "unauthorized")
+    return field
+
+
 def _rate(request: Request, bucket: str, key: str) -> None:
     cfg: GatewayConfig = request.app.state.config
     rl = cfg.rate_limits
@@ -256,6 +282,48 @@ def _register_routes(app: FastAPI) -> None:
                 status, event_id = cloudstore.store_envelope(
                     conn, res.env.field_id.hex(), res.env, canonical,
                     res.raw.hex(), seen_iso)
+                results.append({"status": status, "event_id": event_id})
+                if status == "accepted":
+                    accepted += 1
+                else:
+                    duplicates += 1
+        finally:
+            conn.close()
+        return {"results": results, "accepted": accepted,
+                "duplicates": duplicates, "rejected": rejected}
+
+    # ── gateway-sync (Bearer gateway_sync_token; trusted uplink; §8.2) ────────
+    @app.post("/api/v1/fields/{fid}/gateway-sync")
+    async def gateway_sync(fid: str, request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            # Auth first, so batch handling is never revealed to an
+            # unauthenticated caller (401 outranks 400/413).
+            field = _require_gateway_sync(request, conn, fid)
+            body = await _json_object(request)
+            events = body.get("events")
+            if not isinstance(events, list) or not events:
+                raise ApiError(400, "bad_request", "events must be a non-empty array")
+            if len(events) > 100:
+                raise ApiError(413, "payload_too_large")
+
+            now_iso = db.now_iso()
+            active = field["status"] == "active"        # §4: only active accepts
+            results: list[dict[str, Any]] = []
+            accepted = duplicates = rejected = 0
+            for item in events:
+                reason = cloudstore.validate_gateway_event(item)  # shape first
+                if reason is not None:
+                    results.append({"status": "rejected", "reason": reason})
+                    rejected += 1
+                    continue
+                if not active:
+                    results.append({"status": "rejected",
+                                    "reason": "field-not-active"})
+                    rejected += 1
+                    continue
+                status, event_id = cloudstore.store_gateway_event(
+                    conn, fid, item, now_iso)
                 results.append({"status": status, "event_id": event_id})
                 if status == "accepted":
                     accepted += 1

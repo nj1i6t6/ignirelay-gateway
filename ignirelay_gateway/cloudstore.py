@@ -244,6 +244,17 @@ def set_gateway_sync_token(conn: sqlite3.Connection, field_id_hex: str,
     conn.commit()
 
 
+def gateway_sync_token_digest(conn: sqlite3.Connection,
+                              field_id_hex: str) -> Optional[str]:
+    """The stored SHA-256 digest of this field's `gateway_sync_token` (§8.2 auth),
+    or None if the field has no token. Only the digest is ever stored; the
+    plaintext lives on the on-site gateway (§12.3)."""
+    r = conn.execute(
+        "SELECT token_sha256 FROM gateway_sync_tokens WHERE field_id_hex = ?",
+        (field_id_hex,)).fetchone()
+    return r["token_sha256"] if r else None
+
+
 # ── roster / join ────────────────────────────────────────────────────────────
 def roster_row(conn: sqlite3.Connection, field_id_hex: str,
                author_pubkey_hex: str) -> Optional[dict]:
@@ -383,6 +394,127 @@ def _route(conn: sqlite3.Connection, event_id: str, seen_iso: str,
         "packet_seq, action, reason) VALUES (?, ?, ?, 'Cloud', ?, 0, ?, ?)",
         (event_id, seen_iso, source_node, source_node, action, reason),
     )
+
+
+# ── gateway-sync ingest (§8.2 — trusted on-site gateway uplink, E5) ───────────
+_EVENT_ID_RE = __import__("re").compile(r"^[0-9a-f]{32}$")
+
+
+def _is_int(value: object) -> bool:
+    """True for a real int (bool is NOT accepted — JSON `true`/`false` must not
+    pass an int check)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _opt_int(value: object) -> bool:
+    return value is None or _is_int(value)
+
+
+def validate_gateway_event(obj: object) -> Optional[str]:
+    """§8.2 per-item shape check for a gateway-sync record (the C1 §8.2 event
+    object the gateway's own LAN API emits). Returns None when the item is
+    well-formed, or the reject reason ``"malformed-record"``. No verification
+    re-run happens here (the record was already B4-verified on-site, §14.1) — this
+    only pins the transport shape so a corrupt row cannot poison the field."""
+    if not isinstance(obj, dict):
+        return "malformed-record"
+    eid = obj.get("event_id")
+    if not isinstance(eid, str) or not _EVENT_ID_RE.match(eid):
+        return "malformed-record"
+    et = obj.get("event_type")
+    if not isinstance(et, str) or not apistore.is_valid_type(et):
+        return "malformed-record"
+    prio = obj.get("priority")
+    if not isinstance(prio, str) or not apistore.is_valid_priority(prio):
+        return "malformed-record"
+    if not (_is_int(obj.get("first_seen_ms")) and _is_int(obj.get("last_seen_ms"))):
+        return "malformed-record"
+    if obj["first_seen_ms"] < 0 or obj["last_seen_ms"] < 0:
+        return "malformed-record"
+    if not isinstance(obj.get("source_node"), str) \
+            or not isinstance(obj.get("last_hop"), str):
+        return "malformed-record"
+    anon8 = obj.get("anon8")
+    if anon8 is not None and not isinstance(anon8, str):
+        return "malformed-record"
+    if not (_opt_int(obj.get("safety_state")) and _opt_int(obj.get("lat_1e7"))
+            and _opt_int(obj.get("lng_1e7")) and _opt_int(obj.get("acc_m"))):
+        return "malformed-record"
+    payload = obj.get("payload")
+    if payload is not None and not isinstance(payload, dict):
+        return "malformed-record"
+    return None
+
+
+def store_gateway_event(conn: sqlite3.Connection, field_id_hex: str,
+                        obj: dict, now_iso: str) -> tuple[str, str]:
+    """§8.2 storage for one VALIDATED gateway-sync record. Idempotent by
+    `event_id` within the field:
+
+    - **New** → INSERT a canonical row marked ``origin='gateway'`` (no envelope
+      bytes exist for a LoRa-derived record — that is the whole reason §8.2 is a
+      separate endpoint, OD-2). Returns ``("accepted", event_id)``.
+    - **Existing** (either origin) → ``duplicate``: the first stored record stays
+      canonical (payload / first_seen_ms are never rewritten — first-accepted-wins,
+      §14.4); `last_seen_ms` advances only if the incoming sighting is newer, and a
+      provenance sighting row is recorded. Returns ``("duplicate", event_id)``.
+    """
+    import json
+    event_id = obj["event_id"]
+    source_node = obj["source_node"]
+    exists = conn.execute(
+        "SELECT last_seen_at FROM events WHERE event_id = ? AND field_id_hex = ?",
+        (event_id, field_id_hex)).fetchone()
+    if exists is not None:
+        incoming_last = obj["last_seen_ms"]
+        stored_last = apistore.iso_to_ms(exists["last_seen_at"])
+        if incoming_last > stored_last:
+            conn.execute(
+                "UPDATE events SET last_seen_at = ?, last_hop_node_id = ? "
+                "WHERE event_id = ? AND field_id_hex = ?",
+                (apistore.ms_to_iso(incoming_last), obj["last_hop"],
+                 event_id, field_id_hex))
+        _route(conn, event_id, now_iso, source_node, "dedupe",
+               "gateway-sync-sighting")
+        conn.commit()
+        return "duplicate", event_id
+
+    first_iso = apistore.ms_to_iso(obj["first_seen_ms"])
+    last_iso = apistore.ms_to_iso(obj["last_seen_ms"])
+    payload = obj.get("payload") or {}
+    conn.execute(
+        """
+        INSERT INTO events (
+            event_id, event_type, priority, first_seen_at, last_seen_at,
+            source_node_id, last_hop_node_id, expires_at_ms, replay_epoch,
+            payload_json, anon8, safety_state, lat_1e7, lng_1e7, acc_m,
+            field_id_hex, origin, raw_envelope_hex
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'gateway', NULL)
+        """,
+        (event_id, obj["event_type"], obj["priority"], first_iso, last_iso,
+         source_node, obj["last_hop"], None, None,
+         json.dumps(payload, sort_keys=True), obj.get("anon8"),
+         obj.get("safety_state"), obj.get("lat_1e7"), obj.get("lng_1e7"),
+         obj.get("acc_m"), field_id_hex),
+    )
+    _route(conn, event_id, now_iso, source_node, "store", "gateway-sync")
+    # A gateway-synced record was B4-verified on-site; the trust anchor is the
+    # per-field gateway_sync_token, not a re-run here. The packet log records
+    # that provenance (status 'ok', reason 'gateway-sync') so the read twins'
+    # detail view stays populated — never claiming the cloud re-verified bytes.
+    conn.execute(
+        """
+        INSERT INTO packet_logs (
+            event_id, packet_seq, received_at, src, dst, last_hop_node_id,
+            priority, ttl, security_check_status, security_check_reason,
+            raw_frame_hex, action, reason
+        ) VALUES (?, 0, ?, ?, 'Cloud', ?, ?, 0, 'ok', 'gateway-sync', '',
+                  'store', 'gateway-sync')
+        """,
+        (event_id, now_iso, source_node, obj["last_hop"], obj["priority"]),
+    )
+    conn.commit()
+    return "accepted", event_id
 
 
 # ── app-bundle downlink (§10.4) ──────────────────────────────────────────────

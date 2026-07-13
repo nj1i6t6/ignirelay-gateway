@@ -758,3 +758,23 @@ E1 contract sign-off: 2026-07-09
 - frozen/scope 檢查: `git diff main -- docs/specs/cloud_api_v1.md docs/API_V1.md ignirelay_gateway/wire.py ignirelay_gateway/webapp` **空**；本輪變更僅 gateway repo 7 檔（`db.py`／`cloudsync.py`／`cli.py` ＋ 4 測試檔 `test_cloud_sync_client`／`test_gateway_ingest`／`test_gateway_dedupe`／`test_migration`）；未動 `cloud.py`／`cloudstore.py`／`config.py`／example／`cloud_api_v1.md`／`API_V1.md`。tracked source 無 hardcoded secret/token 字面值；example config `gateway_sync_token=""`。App `e4-app-cloud-integration` clean（未碰）；lab／field-node 未碰。文件無 `TBD/TODO_CONTRACT/PLACEHOLDER`。
 - **deviation / BLOCKED: none。**
 - next: 回報 Codex 覆審 E5-follow-up。通過才由 Owner/Codex 記 E5 sign-off；E6/E7/EC 未開，等 Owner/Codex 指令。E2 §10 VPS USER-GATE 仍待 Owner 真機回填（與本輪無關）。
+
+---
+
+## [2026-07-13] E5-follow-up-2 — evidence-based legacy field backfill READY-FOR-REVIEW — 執行者：Claude（施工 AI，Codex 覆審 E5-follow-up 退修）
+
+- repo\commit: ignirelay-gateway `e0d49e1`（`[E5-follow-up-2] make legacy field backfill evidence-based`）＋本 STATUS commit。**續留分支 `e5-gateway-cloud-sync`（接 `c70517e`/`691aa48`）；未 merge、未 push；App `e4-app-cloud-integration` 未碰。不重做 E5、不開 E6/E7/EC；不宣稱 E5 sign-off／Stage E DONE／Exit。嚴守 frozen `cloud_api_v1.md`/C1 `API_V1.md`/B4 wire 驗證與 reason 詞彙。**
+- 背景: Codex 覆審 E5-follow-up「三主修＋213 tests 已過」，但指出 legacy backfill 仍有**跨場域誤歸屬**風險（只判「目前恰好一個 field」就把全部舊 NULL 歸給它，對「gateway 換場域／re-key／舊 DB 沿用」不安全），且 dedupe 路徑收到真 verified duplicate 時未順手補 NULL scope。兩項本輪修正；其餘三項（mixed provenance、response trust gate、ResourceWarning）Codex 已確認通過。
+- **必修1 — legacy backfill 改依 packet evidence，禁止依「目前只有一個 field」猜測**：
+  - `backfill_legacy_field_scope(conn, fields_by_tag)` 改收完整 `field_tag -> LoraField` mapping（`cfg.fields_by_tag()`），**移除「恰一 hosted field ⇒ 全歸給它」fallback**。
+  - 對每個 `field_id_hex IS NULL` 且有 `ok` 佐證的 canonical event：取其**所有** `ok` packet_logs、從非空 `raw_frame_hex` 解析 LORA-WIRE header `field_tag`（bytes 2..5，同 B4 `_verify`）、對照目前 hosted mapping。**唯有**「≥1 ok 佐證 且 每筆 ok 佐證皆解析到 hosted field 且全部一致指向同一 field」才 backfill 該 public `field_id_hex`。
+  - raw_frame 缺失／壞 hex／unknown tag（非 hosted）／tag 衝突（多個不同 field）→ 保持 NULL、structured log 記 `cloud_sync_backfill_skip` + reason，**絕不猜場域**。CLI 改傳 `cfg.fields_by_tag()`（非 `field_verifiers().keys()`）。
+- **必修2 — 真 duplicate 順手補 legacy NULL scope**：`db.ingest_frame` 驗證成功後取本次 matched field id；**dedupe 分支**：`field_id_hex = COALESCE(field_id_hex, matched_fid)`——只在**現值 NULL** 時補、**只由本次通過 MAC 的 matched field** 補、**已有非 NULL scope 不覆寫**；若已有 scope 與 matched scope **不同**＝scope collision，**保留 first canonical scope** 並 `_LOG.warning` 記 `b4_scope_collision`（絕不靜默把 canonical event 換場域）。`exists` 查詢由 `SELECT 1` 改 `SELECT field_id_hex`（僅多讀一欄，判斷邏輯不變）。**CRC/MAC/TTL/HLC verdict 與 reason 完全不變**（既有 12+ B4 驗證/拒絕/dedupe 測試全綠為證）。
+- **必要測試（7 項全覆蓋）**：①legacy raw frame 屬 A、目前只配 B → 保持 NULL＋零同步（client 對 B `calls==0`、idle）②legacy raw frame 屬 A、配置含 A → 正確補 A 並同步③同配 A/B 各自 legacy → 依 field_tag 分補 A/B、不串場④raw_frame 空/unparseable、及 poison（無 ok 佐證）→ 保持 NULL⑤legacy NULL event 再收同一真 verified duplicate → dedupe 補正確 field_id⑥已有 A scope、再收同 event_id 的 B verified frame → 保留 A、記 `b4_scope_collision`（`assertLogs`）⑦frozen CRC/MAC/TTL/HLC verdict/reason 測試全不變。
+- **驗證（G1 證據，2026-07-13，本 repo）**：
+  - `python -m unittest discover -s tests` → **Ran 217 tests, OK (skipped=1)、exit 0**（follow-up 的 213 → **+4**：ingest 12→14〔dedupe backfill＋scope collision〕、client 26→28〔FieldIsolation 4→6，evidence-based〕）。skipped=1＝LAN live-pipeline bsim（Windows 無，與 E5 無關）。
+  - `python -X tracemalloc=25 -W always::ResourceWarning -m unittest discover -s tests` → **217 OK、`ResourceWarning` 0 條**（follow-up 修的三個 B4 測試連線洩漏維持乾淨）。
+- frozen/scope 檢查: `git diff main -- docs/specs/cloud_api_v1.md docs/API_V1.md ignirelay_gateway/wire.py ignirelay_gateway/webapp` **空**；本輪變更僅 gateway repo 5 檔（`db.py`／`cloudsync.py`／`cli.py` ＋ 測試 `test_cloud_sync_client`／`test_gateway_ingest`）；未動 `cloud.py`／`cloudstore.py`／`config.py`／example／frozen 契約。tracked source 無 hardcoded secret/token；App `e4-app-cloud-integration` clean（未碰）；lab／field-node 未碰。
+- 只有 `security_check_status=='ok'` 可同步、v1 僅上行——兩鐵則本輪不變（backfill 只碰帶 ok 佐證的列；未新增下行）。
+- **deviation / BLOCKED: none。**
+- next: 回報 Codex 最終覆審 E5-follow-up-2。通過才由 Owner/Codex 記 E5 sign-off；E6/E7/EC 未開，等 Owner/Codex 指令。E2 §10 VPS USER-GATE 仍待 Owner 真機回填（與本輪無關）。

@@ -23,3 +23,22 @@ httpx==0.27.2
 # against the committed corpus by tests/test_envelope_conformance.py. Owner may
 # re-pin to 43.x if a Python <=3.12 interpreter is mandated for the gateway.
 cryptography==47.0.0
+
+# E6 (cloud console) — server-side field-join QR SVG rendering (cloud_api_v1.md
+# §4.1 / MASTER_EXECUTION_PLAN E6 "QR 在伺服器端產 SVG"). `segno` is a mature,
+# pure-Python, ZERO-dependency QR library with native SVG output (no Pillow, no
+# CDN, no external resource) — satisfies "使用成熟 QR library、不可手刻 QR
+# algorithm". NOTE (G13): 附錄 F does not yet list a Python QR library; this is a
+# documented E6 addition authorized by the E6 task spec, flagged in STATUS for
+# Owner ratification of the 附錄 F entry. Pinned to the version verified on
+# Python 3.14.1 (pure-Python wheel, no ABI concern).
+segno==1.6.6
+
+# E6 TEST-ONLY — an INDEPENDENT QR decoder (not segno) used only by
+# tests/test_cloud_console.py to prove the rendered QR scans back to the exact
+# IGNI1 payload (E6 DoD "QR SVG 可由獨立 decoder 解出正確 IGNI1 payload"). The
+# Windows wheel bundles the zbar native lib; on platforms without a zbar backend
+# the decode assertion self-skips (the test still runs its portable payload-
+# equality check). Not imported by any runtime code path. G13 test-dep deviation,
+# flagged in STATUS alongside segno.
+pyzbar==0.1.9

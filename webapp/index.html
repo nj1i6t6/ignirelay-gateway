@@ -20,7 +20,18 @@
   <span class="brand"><span class="beacon">烽傳</span> IgniRelay</span>
   <span class="sub">場域管理台</span>
   <span class="chip brand" id="field-name">場域：本地閘道</span>
+  <!-- cloud-only: field switcher (populated from /api/v1/auth/session) -->
+  <label class="field-switch cloud-only" id="field-switch-wrap" hidden>
+    <span class="sub">場域</span>
+    <select class="select" id="field-switch"></select>
+    <span class="chip" id="field-role" hidden>—</span>
+  </label>
   <span class="spacer"></span>
+  <!-- cloud-only: signed-in principal + logout -->
+  <span class="cloud-user cloud-only" id="cloud-user" hidden>
+    <span class="sub mono" id="cloud-username">—</span>
+    <button class="btn" id="logout" type="button">登出</button>
+  </span>
   <span id="conn"><span class="dot idle"></span><span class="sub">未連線</span></span>
   <span class="clock mono" id="clock">--:--:--</span>
 </header>
@@ -40,6 +51,9 @@
     <button class="tab" data-panel="presence">人員足跡</button>
     <button class="tab" data-panel="nodes">節點</button>
     <button class="tab" data-panel="export">匯出</button>
+    <!-- cloud-only tabs (owner/staff console); hidden in the LAN form -->
+    <button class="tab cloud-only" data-panel="manage" hidden>管理</button>
+    <button class="tab cloud-only" data-panel="map" hidden>地圖</button>
   </nav>
 
   <!-- ── SOS 看板 ──────────────────────────────────────────────────────── -->
@@ -141,8 +155,95 @@
     </div>
   </section>
 
+  <!-- ── 管理（雲端後台；owner 全權、staff 名冊唯讀）─────────────────────── -->
+  <section class="panel cloud-only" id="panel-manage">
+    <div class="card">
+      <h2>場域資訊</h2>
+      <div class="detail-grid">
+        <div class="k">場域 ID</div><div class="mono" id="mg-fid">—</div>
+        <div class="k">名稱</div>
+        <div class="mgmt-inline">
+          <span id="mg-name">—</span>
+          <span class="owner-only">
+            <input class="input mgmt-name-input" id="mg-name-input" maxlength="80"
+                   spellcheck="false" placeholder="場域名稱">
+            <button class="btn" id="btn-name-save" type="button">更名</button>
+          </span>
+        </div>
+        <div class="k">狀態</div><div id="mg-status">—</div>
+        <div class="k">建立時間</div><div class="mono" id="mg-created">—</div>
+        <div class="k">狀態變更</div><div class="mono" id="mg-changed">—</div>
+      </div>
+      <div class="owner-only" id="mg-lifecycle">
+        <div class="section-label">生命週期</div>
+        <div class="btn-row" id="mg-transitions"></div>
+        <div class="sub" id="mg-archived-note" hidden>已封存：唯讀，不可再轉換。</div>
+      </div>
+    </div>
+
+    <div class="card owner-only" id="mg-policy-card">
+      <h2>可見性政策</h2>
+      <p class="sub">控制 member 是否可見其他 member 的<strong>非 SOS</strong>足跡。
+        SOS 永遠對全場域可見，任何政策都不會遮蔽。</p>
+      <div class="btn-row">
+        <button class="btn" data-visibility="all" type="button">全部可見</button>
+        <button class="btn" data-visibility="staff_only" type="button">僅 staff 可見</button>
+      </div>
+      <div class="sub" id="mg-policy-current">目前：—</div>
+    </div>
+
+    <div class="card">
+      <h2>名冊</h2>
+      <p class="sub">別名備註為場域主自填，<strong>僅本場域後台可見</strong>，不上 wire、不進 app-bundle。</p>
+      <table class="table">
+        <thead><tr>
+          <th>人員</th><th>角色</th><th>加入時間</th><th>別名備註</th>
+          <th class="owner-only">操作</th>
+        </tr></thead>
+        <tbody id="roster-body"></tbody>
+      </table>
+      <div class="empty" hidden id="roster-empty">尚無成員加入。</div>
+    </div>
+
+    <div class="card owner-only" id="mg-invite-card">
+      <h2>邀請 QR 海報</h2>
+      <p class="sub">QR 由伺服器端產生，內含場域邀請碼；請列印張貼供成員以烽傳 App 掃描加入。
+        邀請碼只在 QR 圖形內，畫面不顯示明碼。</p>
+      <div class="btn-row">
+        <button class="btn primary" id="btn-member-qr" type="button">成員 QR 海報</button>
+        <button class="btn" id="btn-staff-rotate" type="button">輪換 staff token 並產生 QR</button>
+      </div>
+      <div class="sub" id="mg-staff-note"></div>
+    </div>
+
+    <div class="card owner-only" id="mg-ecare-card">
+      <h2>E-CARE 連線設定</h2>
+      <p class="sub">選填。設定後隨 app-bundle 下行；金鑰顯示一律遮蔽尾碼，且永不完整回讀。</p>
+      <label class="mgmt-field"><span class="k">Base URL（需以 https 開頭）</span>
+        <input class="input" id="ecare-url" placeholder="https 開頭的網址" spellcheck="false"></label>
+      <label class="mgmt-field"><span class="k">API Key</span>
+        <input class="input mono" id="ecare-key" type="password"
+               placeholder="留空＝不變更" autocomplete="off"></label>
+      <div class="sub" id="ecare-current">目前金鑰：—</div>
+      <div class="btn-row">
+        <button class="btn primary" id="btn-ecare-save" type="button">儲存</button>
+        <button class="btn danger" id="btn-ecare-clear" type="button">清除金鑰</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── 地圖（E7 掛載點；此階段僅 empty state）──────────────────────────── -->
+  <section class="panel cloud-only" id="panel-map">
+    <div class="card">
+      <h2>場域地圖</h2>
+      <div class="empty" id="map-empty">此場域尚未設定自訂地圖。
+        地圖上傳、校準與人員/節點/SOS 疊加將於 E7 提供。</div>
+      <div id="map-mount" hidden></div>
+    </div>
+  </section>
+
   <div class="footer">
-    烽傳 IgniRelay Gateway · 僅限區域網路使用 · 不連外網
+    <span id="foot-note">烽傳 IgniRelay Gateway · 僅限區域網路使用 · 不連外網</span>
     <span class="mono" id="ver">v—</span>
   </div>
 </main>
@@ -170,6 +271,41 @@
       <button class="btn" id="detail-close">關閉</button>
     </div>
     <div id="detail-body"></div>
+  </div>
+</div>
+
+<!-- ── 雲端 owner/staff 登入 overlay（session cookie；密碼/session 不入 localStorage）─ -->
+<div class="overlay cloud-only" id="cloud-login" hidden>
+  <form class="dialog" id="cloud-login-form" autocomplete="off">
+    <h2>場域主 / staff 登入</h2>
+    <p class="sub">請以場域主或 staff 帳號登入雲端場域後台。</p>
+    <input class="input" id="cl-user" placeholder="帳號" autocomplete="username"
+           spellcheck="false">
+    <input class="input" id="cl-pass" type="password" placeholder="密碼"
+           autocomplete="current-password">
+    <div class="dialog-msg" hidden id="cl-msg">帳號或密碼錯誤，或已被暫時鎖定。</div>
+    <div class="dialog-actions">
+      <button class="btn primary" type="submit">登入</button>
+    </div>
+  </form>
+</div>
+
+<!-- ── QR 海報列印 overlay（server-side SVG；no-store；明碼不入 DOM）──────── -->
+<div class="overlay" id="qr-print" hidden>
+  <div class="dialog">
+    <div class="dialog-head">
+      <h2 id="qr-title">邀請 QR</h2>
+      <span class="spacer"></span>
+      <button class="btn" id="qr-close" type="button">關閉</button>
+    </div>
+    <div class="qr-poster" id="qr-poster">
+      <div class="qr-caption" id="qr-caption">烽傳 IgniRelay 場域</div>
+      <div class="qr-wrap" id="qr-svg"></div>
+      <div class="qr-hint" id="qr-hint">用烽傳 App 掃描以加入場域</div>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn primary" id="qr-do-print" type="button">列印</button>
+    </div>
   </div>
 </div>
 

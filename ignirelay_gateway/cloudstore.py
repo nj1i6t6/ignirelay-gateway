@@ -40,7 +40,9 @@ def init_cloud_schema(conn: sqlite3.Connection) -> None:
             status TEXT NOT NULL,
             peer_visibility TEXT NOT NULL DEFAULT 'all',
             created_ms INTEGER NOT NULL,
-            status_changed_ms INTEGER NOT NULL
+            status_changed_ms INTEGER NOT NULL,
+            ecare_base_url TEXT,
+            ecare_api_key TEXT
         );
         CREATE TABLE IF NOT EXISTS owner_accounts (
             username TEXT PRIMARY KEY,
@@ -84,6 +86,13 @@ def init_cloud_schema(conn: sqlite3.Connection) -> None:
     have = {r[1] for r in conn.execute("PRAGMA table_info(sos_acks)")}
     if "field_id_hex" not in have:
         conn.execute("ALTER TABLE sos_acks ADD COLUMN field_id_hex TEXT")
+    # fields: E6 adds the nullable per-field E-CARE settings columns
+    # (cloud_api_v1.md §9.1). Additive; a pre-E6 fields table gains them here.
+    have_fields = {r[1] for r in conn.execute("PRAGMA table_info(fields)")}
+    if "ecare_base_url" not in have_fields:
+        conn.execute("ALTER TABLE fields ADD COLUMN ecare_base_url TEXT")
+    if "ecare_api_key" not in have_fields:
+        conn.execute("ALTER TABLE fields ADD COLUMN ecare_api_key TEXT")
     conn.commit()
 
 
@@ -134,6 +143,52 @@ def set_peer_visibility(conn: sqlite3.Connection, field_id_hex: str,
     conn.execute("UPDATE fields SET peer_visibility = ? WHERE field_id_hex = ?",
                  (value, field_id_hex))
     conn.commit()
+
+
+def set_field_name(conn: sqlite3.Connection, field_id_hex: str,
+                   name: str) -> None:
+    conn.execute("UPDATE fields SET name = ? WHERE field_id_hex = ?",
+                 (name, field_id_hex))
+    conn.commit()
+
+
+def set_ecare(conn: sqlite3.Connection, field_id_hex: str, *,
+              base_url: Optional[str] = None, set_base: bool = False,
+              api_key: Optional[str] = None, set_key: bool = False) -> None:
+    """Update the nullable per-field E-CARE settings (§9.1). Each value is only
+    written when its `set_*` flag is True, so a PATCH may change one without
+    clearing the other. `None` clears. The api_key is stored as given (a field
+    tenant credential, not a system secret — §10.4 rationale); it is NEVER
+    returned in full by any read path (see `ecare_view`, §12.4)."""
+    if set_base:
+        conn.execute("UPDATE fields SET ecare_base_url = ? WHERE field_id_hex = ?",
+                     (base_url, field_id_hex))
+    if set_key:
+        conn.execute("UPDATE fields SET ecare_api_key = ? WHERE field_id_hex = ?",
+                     (api_key, field_id_hex))
+    conn.commit()
+
+
+def _field_col(field_row: dict, col: str) -> Optional[str]:
+    """Read a column that predates the E6 migration safely (a `fields` row read
+    before the ALTER lacks the key)."""
+    return field_row.get(col) if field_row else None
+
+
+def mask_api_key(key: Optional[str]) -> Optional[str]:
+    """Display masking (§12.4): at most the last 4 chars, else None. The full
+    key never leaves the server through a read path (the app-bundle §10.4 full
+    delivery is a separate, deliberate exception handled in cloud.py)."""
+    if not key:
+        return None
+    return "…" + key[-4:]
+
+
+def ecare_view(field_row: dict) -> dict:
+    """The masked `ecare` block for the §9 field object: base_url as stored (not
+    a secret) + api_key_masked (last-4 only). Unset ⇒ both None."""
+    return {"base_url": _field_col(field_row, "ecare_base_url"),
+            "api_key_masked": mask_api_key(_field_col(field_row, "ecare_api_key"))}
 
 
 # ── accounts / bindings / sessions ───────────────────────────────────────────

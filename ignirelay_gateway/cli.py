@@ -32,7 +32,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import cloudauth, cloudstore, keys
+from . import cloudauth, cloudstore, fieldqr, keys
 from .config import DEFAULT_CONFIG_PATH, GatewayConfig, init_config
 from .db import (
     DEFAULT_DB,
@@ -158,12 +158,11 @@ def _cloud_dispatch(args, config_path: Path, cfg, conn, now: int) -> int:
                     "(field_secrets_b64), permission 600, never committed.",
         }
         if args.base_url:
-            b64s = base64.urlsafe_b64encode(secret).rstrip(b"=").decode()
-            name_q = urllib.parse.quote(args.name)
-            base_q = urllib.parse.quote(args.base_url)
-            member_qr = f"IGNI1:{b64s}:{name_q}:{base_q}"
-            out["member_qr"] = member_qr
-            out["staff_qr"] = f"{member_qr}:{urllib.parse.quote(staff_plain)}"
+            # Shared IGNI1 builder — byte-identical to the E6 console QR (fieldqr).
+            out["member_qr"] = fieldqr.member_qr_payload(
+                secret, args.name, args.base_url)
+            out["staff_qr"] = fieldqr.staff_qr_payload(
+                secret, args.name, args.base_url, staff_plain)
         print(json.dumps(out, indent=2))
         return 0
 

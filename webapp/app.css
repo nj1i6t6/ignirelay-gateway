@@ -3,6 +3,12 @@
 
 * { box-sizing: border-box; }
 
+/* The `hidden` attribute must always win, even over author display rules
+ * (.chip / .tab / .field-switch / .cloud-user set an explicit display that
+ * would otherwise override the UA [hidden] rule). app.js toggles visibility
+ * via the hidden attribute throughout. */
+[hidden] { display: none !important; }
+
 html, body {
   margin: 0;
   background: var(--ig-bg-0);
@@ -324,4 +330,73 @@ html, body {
   white-space: pre-wrap;
   word-break: break-all;
   overflow: auto;
+}
+
+/* ── E6 cloud console ─────────────────────────────────────────────────── */
+/* cloud-only elements are hidden by the [hidden] attribute until app.js
+ * detects the cloud form and unhides them per role. */
+.appbar .field-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.appbar .field-switch .select { padding: 3px 8px; }
+.appbar .cloud-user {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.mgmt-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mgmt-name-input { width: auto; max-width: 220px; margin-top: 0; }
+.mgmt-field { display: block; margin-top: 12px; }
+.mgmt-field .k {
+  display: block;
+  color: var(--ig-text-2);
+  font-size: 12px;
+  margin-bottom: 2px;
+}
+.mgmt-field .input { margin-top: 0; }
+
+/* roster inline editors */
+.roster-note-input { width: 100%; max-width: 260px; margin-top: 0; }
+.roster-role-select { padding: 3px 8px; }
+
+/* QR poster (print-friendly light card; the QR SVG carries its own white
+ * quiet-zone so it scans on any background). */
+.qr-poster {
+  background: var(--ig-text-0);
+  color: var(--ig-bg-0);
+  border-radius: var(--ig-radius-card);
+  padding: 20px;
+  text-align: center;
+}
+.qr-caption { font-size: 16px; font-weight: 600; margin-bottom: 12px; }
+.qr-wrap { display: inline-block; }
+.qr-wrap svg { width: 100%; height: auto; max-width: 260px; display: block; }
+.qr-hint { font-size: 12px; margin-top: 12px; }
+
+@media print {
+  body > *:not(#qr-print) { display: none !important; }
+  #qr-print { position: static; background: none; padding: 0; display: block; }
+  #qr-print .dialog-head, #qr-print .dialog-actions { display: none; }
+  #qr-print .dialog { width: auto; border: none; }
+}
+
+/* ── narrow / mobile (≤640px): the appbar wraps instead of overflowing, and
+ * wide tables scroll inside their own card rather than blowing out the page. */
+@media (max-width: 640px) {
+  .appbar { flex-wrap: wrap; height: auto; padding: 8px 12px; row-gap: 6px; }
+  .appbar .clock { display: none; }
+  .appbar > .sub { display: none; }        /* the "場域管理台" subtitle */
+  .kpis { grid-template-columns: repeat(2, 1fr); }
+  .card { overflow-x: auto; }              /* wide tables scroll within the card */
+  .table th { position: static; }          /* no sticky offset vs the wrapped appbar */
 }

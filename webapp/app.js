@@ -35,6 +35,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
     byId("panel-" + tab.dataset.panel).classList.add("active");
     activePanel = tab.dataset.panel;
     if (activePanel === "events") { evFilter.offset = 0; }
+    if (activePanel === "manage") { refreshManage(); }
     refresh();
   });
 });
@@ -75,20 +76,41 @@ function setConn(ok, lastMs) {
   el.append(dot, label);
 }
 
-/* ── token storage ───────────────────────────────────────────────────── */
+/* ── deployment mode (LAN vs cloud) ──────────────────────────────────────
+ * ONE webapp, two server forms (DESIGN_LANGUAGE single-source rule; E6).
+ *   LAN   : admin-token Bearer, unprefixed /api/*, one implicit field.
+ *   cloud : owner/staff session cookie, /api/v1/fields/{fid}/*, field switcher,
+ *           owner/staff management. Detected at boot from /api/v1/health. */
+const MODE = { cloud: false, healthPath: "/api/health" };
+let curFid = null;          // cloud: selected field_id_hex
+let curRole = null;         // cloud: this account's role on curFid
+let sessionUser = null;
+let sessionFields = [];
+
+function apiBase() { return MODE.cloud ? ("/api/v1/fields/" + curFid) : "/api"; }
+function authReady() { return MODE.cloud ? (curFid !== null) : !!getToken(); }
+
+/* ── token storage (LAN only) ────────────────────────────────────────── */
 const TOKEN_KEY = "ig_admin_token";
 function getToken() { return localStorage.getItem(TOKEN_KEY) || ""; }
 function setToken(t) { localStorage.setItem(TOKEN_KEY, t); }
 function clearToken() { localStorage.removeItem(TOKEN_KEY); }
 
 /* ── API single entry point ──────────────────────────────────────────────
- * The ONLY place that calls fetch(). Attaches the Bearer token, maps 401 to a
- * token reset + re-login, and reports every success/failure to setConn().
- * options: { method, body (json-serialised), raw (return Response) }. */
+ * The ONLY place that calls fetch(). LAN attaches the Bearer admin token;
+ * cloud sends the HttpOnly session cookie (credentials:include) — password /
+ * session / token are NEVER placed in localStorage in cloud mode. 401 maps to
+ * the mode's login; every success/failure reports to setConn().
+ * options: { method, body (json), raw (return Response), silent (no 401/conn
+ * side effects — for probes / login where the caller handles errors) }. */
 async function apiGet(path, options = {}) {
   const opts = { method: options.method || "GET", headers: {} };
-  const token = getToken();
-  if (token) opts.headers["Authorization"] = "Bearer " + token;
+  if (MODE.cloud) {
+    opts.credentials = "include";              // session cookie
+  } else {
+    const token = getToken();
+    if (token) opts.headers["Authorization"] = "Bearer " + token;
+  }
   if (options.body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(options.body);
@@ -97,26 +119,27 @@ async function apiGet(path, options = {}) {
   try {
     res = await fetch(path, opts);
   } catch (err) {
-    setConn(false, lastOkMs);
+    if (!options.silent) setConn(false, lastOkMs);
     throw err;
   }
   if (res.status === 401) {
-    clearToken();
-    setConn(false, lastOkMs);
-    showLogin(true);
+    if (!options.silent) {
+      if (MODE.cloud) { onCloudUnauthorized(); }
+      else { clearToken(); setConn(false, lastOkMs); showLogin(true); }
+    }
     throw new Error("unauthorized");
   }
   if (!res.ok) {
-    setConn(false, lastOkMs);
+    if (!options.silent) setConn(false, lastOkMs);
     throw new Error("HTTP " + res.status);
   }
   lastOkMs = Date.now();
-  setConn(true, lastOkMs);
+  if (!options.silent) setConn(true, lastOkMs);
   if (options.raw) return res;
   return res.json();
 }
 
-/* ── login overlay ───────────────────────────────────────────────────── */
+/* ── LAN token login overlay ─────────────────────────────────────────── */
 function showLogin(withError) {
   show("login", true);
   show("login-msg", !!withError);
@@ -132,6 +155,48 @@ byId("login-form").addEventListener("submit", async (e) => {
   setToken(v);
   hideLogin();
   await refresh();           // a 401 here re-opens the overlay with an error
+});
+
+/* ── cloud owner/staff login overlay ─────────────────────────────────── */
+function showCloudLogin(withError) {
+  show("cloud-login", true);
+  show("cl-msg", !!withError);
+  const i = byId("cl-user");
+  byId("cl-pass").value = "";
+  if (i) i.focus();
+}
+function hideCloudLogin() { show("cloud-login", false); }
+function onCloudUnauthorized() {
+  curFid = null;                     // stop the poll until re-auth
+  setConn(false, lastOkMs);
+  showCloudLogin(false);
+}
+
+byId("cloud-login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const u = byId("cl-user").value.trim();
+  const p = byId("cl-pass").value;
+  if (!u || !p) return;
+  try {
+    // silent: this call handles its own errors (bad password / throttle).
+    await apiGet("/api/v1/auth/login",
+                 { method: "POST", body: { username: u, password: p }, silent: true });
+  } catch (err) {
+    show("cl-msg", true);
+    byId("cl-pass").value = "";       // never keep the password around
+    return;
+  }
+  byId("cl-pass").value = "";
+  hideCloudLogin();
+  await cloudBootstrap();
+});
+
+byId("logout").addEventListener("click", async () => {
+  try { await apiGet("/api/v1/auth/logout", { method: "POST", silent: true }); }
+  catch (e) { /* ignore */ }
+  sessionUser = null; sessionFields = []; curFid = null; curRole = null;
+  clearAllPanels();
+  showCloudLogin(false);
 });
 
 /* ── formatters ──────────────────────────────────────────────────────── */
@@ -240,7 +305,7 @@ function renderSosActive(active) {
 
 async function ackSos(eventId, btn) {
   try {
-    await apiGet("/api/sos/" + eventId + "/ack", { method: "POST", body: {} });
+    await apiGet(apiBase() + "/sos/" + eventId + "/ack", { method: "POST", body: {} });
     acked.add(eventId);
     btn.disabled = true;
     btn.textContent = "已確認處理";
@@ -253,7 +318,7 @@ async function refreshResolved() {
   const host = byId("sos-resolved");
   let data;
   try {
-    data = await apiGet("/api/events?type=SOS&limit=500");
+    data = await apiGet(apiBase() + "/events?type=SOS&limit=500");
   } catch (e) { return; }
   const latest = new Map();   // anon8 -> latest-by-first_seen SOS event
   data.events.forEach((e) => {
@@ -326,7 +391,7 @@ async function refreshEvents() {
   q.set("limit", String(evFilter.limit));
   q.set("offset", String(evFilter.offset));
   let data;
-  try { data = await apiGet("/api/events?" + q.toString()); }
+  try { data = await apiGet(apiBase() + "/events?" + q.toString()); }
   catch (e) { return; }
   renderEvents(data);
 }
@@ -395,7 +460,7 @@ function monoCell(text, full) {
 
 async function openDetail(id) {
   let d;
-  try { d = await apiGet("/api/events/" + id); }
+  try { d = await apiGet(apiBase() + "/events/" + id); }
   catch (e) { return; }
   renderDetail(d);
   show("detail", true);
@@ -504,7 +569,7 @@ function renderNodes(rows) {
 
 /* ── exports ─────────────────────────────────────────────────────────── */
 async function downloadExport(kind) {
-  const path = kind === "csv" ? "/api/export.csv" : "/api/export.json";
+  const path = apiBase() + (kind === "csv" ? "/export.csv" : "/export.json");
   const name = kind === "csv" ? "ignirelay-events.csv" : "ignirelay-events.json";
   try {
     const res = await apiGet(path, { raw: true });
@@ -526,14 +591,15 @@ document.querySelectorAll("[data-act]").forEach((btn) => {
 const POLL_MS = 3000;
 
 async function refresh() {
-  if (!getToken() || document.hidden) return;
+  if (document.hidden || !authReady()) return;
+  const base = apiBase();
   let sos, nodes, presence, events24;
   try {
     [sos, nodes, presence, events24] = await Promise.all([
-      apiGet("/api/sos/active"),
-      apiGet("/api/nodes"),
-      apiGet("/api/presence"),
-      apiGet("/api/events?since_ms=" + (Date.now() - 86400000) + "&limit=1"),
+      apiGet(base + "/sos/active"),
+      apiGet(base + "/nodes"),
+      apiGet(base + "/presence"),
+      apiGet(base + "/events?since_ms=" + (Date.now() - 86400000) + "&limit=1"),
     ]);
   } catch (e) { return; }       // 401 / network already surfaced via apiGet
   renderKpis(sos, nodes, presence, events24);
@@ -541,18 +607,359 @@ async function refresh() {
   else if (activePanel === "nodes") renderNodes(nodes.nodes);
   else if (activePanel === "presence") renderPresence(presence.presence);
   else if (activePanel === "events") await refreshEvents();
+  // manage / map panels are loaded on demand (tab switch / field switch),
+  // not on the 3 s dashboard poll — the poll must not clobber owner inputs.
 }
 
-/* version label (health needs no token, so this works pre-login too). */
+/* version label (health needs no auth, so this works pre-login too). */
 async function loadVersion() {
-  try { const h = await apiGet("/api/health"); setText("ver", h.version || "v—"); }
+  try { const h = await apiGet(MODE.healthPath, { silent: true });
+        setText("ver", h.version || "v—"); }
   catch (e) { /* leave placeholder */ }
 }
 
 /* ── boot ─────────────────────────────────────────────────────────────── */
-loadVersion();
-if (getToken()) { refresh(); } else { showLogin(false); }
-setInterval(refresh, POLL_MS);
+async function detectMode() {
+  // Probe the cloud health endpoint (goes through the single fetch path). A
+  // cloud server answers 200 with version "cloud-*"; the LAN form has no
+  // /api/v1/health (404) → LAN.
+  try {
+    const r = await apiGet("/api/v1/health", { raw: true, silent: true });
+    const j = await r.json();
+    if (j && typeof j.version === "string" && j.version.indexOf("cloud") === 0) {
+      MODE.cloud = true;
+      MODE.healthPath = "/api/v1/health";
+      return;
+    }
+  } catch (e) { /* not the cloud form */ }
+  MODE.cloud = false;
+  MODE.healthPath = "/api/health";
+}
+
+function applyModeToUi() {
+  if (!MODE.cloud) return;                 // LAN: cloud-only stays hidden
+  show("field-name", false);               // replaced by the field switcher
+  show("field-switch-wrap", true);
+  show("cloud-user", true);
+  const fn = byId("foot-note");
+  if (fn) fn.textContent = "烽傳 IgniRelay 雲端場域後台 · 不連外網";
+}
+
+async function boot() {
+  await detectMode();
+  applyModeToUi();
+  await loadVersion();
+  if (MODE.cloud) {
+    await cloudBootstrap();
+  } else {
+    if (getToken()) { refresh(); } else { showLogin(false); }
+  }
+  setInterval(refresh, POLL_MS);
+}
+boot();
+
+/* ════════════════════════════════════════════════════════════════════════
+ * E6 cloud console — owner/staff session, field switcher, management panels.
+ * Every request goes through apiGet() (no fetch() is added here — single path).
+ * Role gating here is cosmetic; the API layer enforces owner/staff/member.
+ * ════════════════════════════════════════════════════════════════════════ */
+const STATUS_ZH = { created: "建立中", active: "運作中",
+                    closed: "已結束", archived: "已封存" };
+const TRANSITIONS = {
+  created: [["active", "啟用場域"]],
+  active: [["closed", "結束場域"]],
+  closed: [["active", "重新開啟"], ["archived", "封存"]],
+  archived: [],
+};
+
+async function cloudBootstrap() {
+  let sess;
+  try { sess = await apiGet("/api/v1/auth/session"); }
+  catch (e) { showCloudLogin(false); return; }
+  onSession(sess);
+}
+
+function onSession(sess) {
+  hideCloudLogin();
+  sessionUser = sess.username;
+  sessionFields = Array.isArray(sess.fields) ? sess.fields : [];
+  setText("cloud-username", sessionUser);
+  if (sessionFields.length === 0) {
+    curFid = null; curRole = null;
+    populateSwitcher();
+    setConn(true, lastOkMs);
+    return;
+  }
+  const keep = sessionFields.find((f) => f.field_id_hex === curFid);
+  const active = keep || sessionFields[0];
+  curFid = active.field_id_hex;
+  curRole = active.role;
+  populateSwitcher();
+  applyRole();
+  refresh();
+  if (activePanel === "manage") refreshManage();
+}
+
+async function refreshSessionField() {
+  try {
+    const s = await apiGet("/api/v1/auth/session");
+    sessionFields = Array.isArray(s.fields) ? s.fields : [];
+    const f = sessionFields.find((x) => x.field_id_hex === curFid);
+    if (f) curRole = f.role;
+    populateSwitcher();
+    applyRole();
+  } catch (e) { /* handled in apiGet */ }
+}
+
+function curFieldName() {
+  const f = sessionFields.find((x) => x.field_id_hex === curFid);
+  return f ? f.name : null;
+}
+
+function populateSwitcher() {
+  const sel = byId("field-switch");
+  if (!sel) return;
+  clear(sel);
+  sessionFields.forEach((f) => {
+    const o = el("option", null,
+                 f.name + "（" + (STATUS_ZH[f.status] || f.status) + "）");
+    o.value = f.field_id_hex;
+    sel.append(o);
+  });
+  if (curFid) sel.value = curFid;
+  updateFieldLabel();
+}
+
+function updateFieldLabel() {
+  const rc = byId("field-role");
+  if (!rc) return;
+  rc.textContent = curRole === "owner" ? "場域主"
+                 : (curRole === "staff" ? "staff" : "—");
+  rc.classList.toggle("brand", curRole === "owner");
+  show("field-role", !!curRole);
+}
+
+byId("field-switch").addEventListener("change", (e) => switchField(e.target.value));
+
+function switchField(fid) {
+  if (!fid || fid === curFid) return;
+  curFid = fid;
+  const f = sessionFields.find((x) => x.field_id_hex === fid);
+  curRole = f ? f.role : null;
+  clearAllPanels();               // no residue from the previous field
+  applyRole();
+  updateFieldLabel();
+  refresh();
+  if (activePanel === "manage") refreshManage();
+}
+
+function applyRole() {
+  const isOwner = curRole === "owner";
+  document.querySelectorAll(".tab.cloud-only").forEach((t) => t.removeAttribute("hidden"));
+  document.querySelectorAll("#panel-manage .owner-only").forEach((n) => {
+    if (isOwner) n.removeAttribute("hidden"); else n.setAttribute("hidden", "");
+  });
+  updateFieldLabel();
+}
+
+function clearAllPanels() {
+  acked.clear();
+  ["sos-active", "sos-resolved", "events-body", "presence-body",
+   "nodes-body", "roster-body"].forEach((id) => { const n = byId(id); if (n) clear(n); });
+  closeQrPoster();
+  ["ecare-url", "ecare-key", "mg-name-input"].forEach((id) => {
+    const n = byId(id); if (n) n.value = "";
+  });
+  setText("mg-staff-note", "");
+  evFilter.offset = 0;
+}
+
+/* ── management data ─────────────────────────────────────────────────── */
+async function refreshManage() {
+  if (!MODE.cloud || !curFid) return;
+  let meta, roster;
+  try {
+    [meta, roster] = await Promise.all([
+      apiGet(apiBase()),                 // GET /api/v1/fields/{fid}
+      apiGet(apiBase() + "/roster"),
+    ]);
+  } catch (e) { return; }
+  renderFieldMeta(meta);
+  renderRoster(roster.roster || []);
+}
+
+function statusChipCls(status) {
+  if (status === "active") return "ok";
+  if (status === "archived") return "p0";
+  if (status === "closed") return "p1";
+  return "";
+}
+
+function renderFieldMeta(meta) {
+  const fidCell = byId("mg-fid");
+  fidCell.textContent = meta.field_id_hex; fidCell.title = meta.field_id_hex;
+  setText("mg-name", meta.name);
+  const ni = byId("mg-name-input");
+  if (ni && document.activeElement !== ni) ni.value = meta.name;
+  const st = byId("mg-status"); clear(st);
+  st.append(el("span", "chip " + statusChipCls(meta.status),
+               STATUS_ZH[meta.status] || meta.status));
+  byId("mg-created").textContent = absTime(meta.created_ms);
+  byId("mg-changed").textContent = absTime(meta.status_changed_ms);
+  const tr = byId("mg-transitions"); clear(tr);
+  (TRANSITIONS[meta.status] || []).forEach(([target, label]) => {
+    const b = el("button", "btn", label);
+    b.addEventListener("click", () => patchField({ status: target }));
+    tr.append(b);
+  });
+  show("mg-archived-note", meta.status === "archived");
+  setText("mg-policy-current",
+          "目前：" + (meta.peer_visibility === "staff_only" ? "僅 staff 可見" : "全部可見"));
+  document.querySelectorAll("#mg-policy-card [data-visibility]").forEach((b) => {
+    b.classList.toggle("primary", b.dataset.visibility === meta.peer_visibility);
+  });
+  const eu = byId("ecare-url");
+  if (eu && document.activeElement !== eu) {
+    eu.value = (meta.ecare && meta.ecare.base_url) || "";
+  }
+  const masked = meta.ecare && meta.ecare.api_key_masked;
+  setText("ecare-current", "目前金鑰：" + (masked ? masked : "（未設定）"));
+}
+
+function renderRoster(rows) {
+  const body = byId("roster-body"); clear(body);
+  show("roster-empty", rows.length === 0);
+  const isOwner = curRole === "owner";
+  rows.forEach((r) => {
+    const tr = el("tr");
+    const who = el("td", "mono", trunc(r.anon8, 8)); who.title = r.anon8; tr.append(who);
+    if (isOwner) {
+      const rtd = el("td");
+      const sel = el("select", "select roster-role-select");
+      ["member", "staff"].forEach((role) => {
+        const o = el("option", null, role); o.value = role;
+        if (r.role === role) o.selected = true;
+        sel.append(o);
+      });
+      rtd.append(sel); tr.append(rtd);
+    } else {
+      tr.append(el("td", null, r.role));
+    }
+    tr.append(timeCell(r.joined_ms));
+    if (isOwner) {
+      const ntd = el("td");
+      const inp = el("input", "input roster-note-input");
+      inp.value = r.note || ""; inp.maxLength = 200; inp.placeholder = "別名備註";
+      ntd.append(inp); tr.append(ntd);
+      const atd = el("td", "owner-only");
+      const save = el("button", "btn", "更新");
+      save.addEventListener("click", () => {
+        const role = tr.querySelector(".roster-role-select").value;
+        const note = tr.querySelector(".roster-note-input").value;
+        patchRoster(r.anon8, { role: role, note: note });
+      });
+      atd.append(save); tr.append(atd);
+    } else {
+      tr.append(el("td", null, r.note || "—"));
+    }
+    body.append(tr);
+  });
+}
+
+/* ── management mutations (owner; the API enforces role) ─────────────── */
+async function patchField(body) {
+  let meta;
+  try { meta = await apiGet(apiBase(), { method: "PATCH", body }); }
+  catch (e) { return; }
+  renderFieldMeta(meta);
+  await refreshSessionField();      // status/name change → refresh switcher labels
+}
+
+async function patchRoster(anon8, body) {
+  try { await apiGet(apiBase() + "/roster/" + anon8, { method: "PATCH", body }); }
+  catch (e) { return; }
+  refreshManage();
+}
+
+byId("btn-name-save").addEventListener("click", () => {
+  const v = byId("mg-name-input").value.trim();
+  if (v.length < 1 || v.length > 80) return;
+  patchField({ name: v });
+});
+
+document.querySelectorAll("#mg-policy-card [data-visibility]").forEach((b) => {
+  b.addEventListener("click", () => patchField({ peer_visibility: b.dataset.visibility }));
+});
+
+byId("btn-ecare-save").addEventListener("click", () => {
+  const url = byId("ecare-url").value.trim();
+  const key = byId("ecare-key").value;
+  if (url !== "" && !/^https:\/\//i.test(url)) {
+    setText("ecare-current", "Base URL 需以 https 開頭，或留空。");
+    return;
+  }
+  const body = { ecare_base_url: url === "" ? null : url };
+  if (key !== "") body.ecare_api_key = key;   // empty ⇒ leave the key unchanged
+  byId("ecare-key").value = "";                // never keep the key in the DOM
+  patchField(body);
+});
+
+byId("btn-ecare-clear").addEventListener("click", () => {
+  byId("ecare-key").value = "";
+  patchField({ ecare_api_key: null });
+});
+
+/* ── QR posters (server-side SVG; secret only in the bitmap) ──────────── */
+byId("btn-member-qr").addEventListener("click", async () => {
+  let svg;
+  try {
+    const r = await apiGet(apiBase() + "/member-qr.svg", { raw: true });
+    svg = await r.text();
+  } catch (e) {
+    setText("mg-staff-note",
+            "無法產生成員 QR：請確認伺服器已設定 public_base_url（https）。");
+    return;
+  }
+  openQrPoster("成員邀請 QR", curFieldName() || "烽傳場域",
+               "用烽傳 App 掃描以加入場域（成員）", svg);
+});
+
+byId("btn-staff-rotate").addEventListener("click", async () => {
+  if (!window.confirm("輪換後，舊的 staff QR 會立即失效。確定要輪換嗎？")) return;
+  let res;
+  try { res = await apiGet(apiBase() + "/staff-token/rotate", { method: "POST", body: {} }); }
+  catch (e) { return; }
+  const tok = res.staff_invite_token || "";
+  const tail = tok.length > 4 ? "…" + tok.slice(-4) : "…";
+  if (res.staff_qr_svg) {
+    setText("mg-staff-note", "已輪換 staff token（僅顯示尾碼 " + tail + "）。");
+    openQrPoster("staff 邀請 QR", curFieldName() || "烽傳場域",
+                 "用烽傳 App 掃描以加入場域（staff）", res.staff_qr_svg);
+  } else {
+    setText("mg-staff-note",
+            "已輪換 staff token（尾碼 " + tail + "）。設定 public_base_url（https）後可產生 QR 海報。");
+  }
+});
+
+function openQrPoster(title, caption, hint, svg) {
+  setText("qr-title", title);
+  setText("qr-caption", caption);
+  setText("qr-hint", hint);
+  const host = byId("qr-svg");
+  clear(host);
+  host.innerHTML = svg;             // server-generated segno SVG (path-only, no script)
+  show("qr-print", true);
+}
+function closeQrPoster() {
+  show("qr-print", false);
+  const host = byId("qr-svg");
+  if (host) clear(host);            // drop the secret-bearing SVG from the DOM on close
+}
+byId("qr-close").addEventListener("click", closeQrPoster);
+byId("qr-print").addEventListener("click", (ev) => {
+  if (ev.target === byId("qr-print")) closeQrPoster();
+});
+byId("qr-do-print").addEventListener("click", () => window.print());
 
 /* expose utils (keeps the template contract: relTime / setConn / apiGet) */
 window.IgniShell = { relTime, setConn, apiGet };

@@ -22,6 +22,9 @@
 
   "pbkdf2_iterations": 600000,
 
+  "__comment_public_base_url": "E6 cloud console. This server's OWN public https base URL (the domain E2 provisions). Used only to build the member/staff join-QR payloads (cloud_api_v1.md §4.1 seg3). NOT a secret. Leave blank on a LAN gateway; set it on the cloud form so the console can render join QRs.",
+  "public_base_url": "",
+
   "__comment_cloud_sync": "E5 on-site gateway -> cloud uplink. Set these on an on-site (LAN-form) gateway with internet backhaul to push its B4-verified events up to the cloud field service. gateway_sync_token is the per-field secret printed once by cloud `field-add`; keep the REAL value only in the mode-600 config or the IGNIRELAY_GATEWAY_SYNC_TOKEN env var (never in the repo, never in a log). Leave blank to disable cloud-sync.",
   "cloud_base_url": "",
   "cloud_field_id_hex": "",

@@ -88,6 +88,13 @@ class GatewayConfig:
     gateway_sync_token: str = ""
     cloud_sync_batch_size: int = DEFAULT_CLOUD_SYNC_BATCH_SIZE
     cloud_sync_interval_s: float = DEFAULT_CLOUD_SYNC_INTERVAL_S
+    # E6 cloud console. This server's OWN public https base URL, used only to
+    # build the member/staff join QR payloads (cloud_api_v1.md §4.1 seg3 — the
+    # `https://` cloud base the App POSTs its join to). Additive; empty = the
+    # QR endpoints report `no_public_base_url` (honest — the operator must set
+    # it). NOT a secret. Distinct from `cloud_base_url` (that is the UPSTREAM
+    # cloud an on-site LAN gateway pushes to via E5).
+    public_base_url: str = ""
 
     # -- (de)serialization -----------------------------------------------------
     @classmethod
@@ -117,6 +124,7 @@ class GatewayConfig:
                 "cloud_sync_batch_size", DEFAULT_CLOUD_SYNC_BATCH_SIZE)),
             cloud_sync_interval_s=float(raw.get(
                 "cloud_sync_interval_s", DEFAULT_CLOUD_SYNC_INTERVAL_S)),
+            public_base_url=str(raw.get("public_base_url", "")),
         )
 
     @classmethod
@@ -140,6 +148,7 @@ class GatewayConfig:
             "gateway_sync_token": self.gateway_sync_token,
             "cloud_sync_batch_size": self.cloud_sync_batch_size,
             "cloud_sync_interval_s": self.cloud_sync_interval_s,
+            "public_base_url": self.public_base_url,
         }
 
     def is_cloud(self) -> bool:

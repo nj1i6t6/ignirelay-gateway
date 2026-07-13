@@ -20,12 +20,13 @@ E5-follow-up adds:
 from __future__ import annotations
 
 import json
+import secrets
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
-from ignirelay_gateway import apistore, cloudsync, db, keys
+from ignirelay_gateway import apistore, cloudsync, db, keys, wire
 
 import _corpus
 import _cloudhelp as H
@@ -33,6 +34,24 @@ import _cloudhelp as H
 # The single corpus field id used throughout: the value B4 now writes as scope
 # and the value `self.cloud()` provisions — one consistent public field_id_hex.
 SCOPE_FID = keys.derive_field_id(_corpus.test_field_secret()).hex()
+_GOOD_SOS = "sos_trapped_fix_flags00_ttl1"
+
+
+def frame_for(secret: bytes, *, event_id: bytes | None = None) -> str:
+    """Re-seal the corpus good SOS frame's decoded params for `secret`'s field
+    (optionally overriding the event_id). The returned frame_hex verifies `ok`
+    against that field's LoRa MAC key only, so its stored raw frame carries that
+    field's real field_tag — the evidence the legacy backfill reads."""
+    good = bytes.fromhex(_corpus.frame_by_name(_GOOD_SOS)["frame_hex"])
+    p = wire.verify_lora_frame(
+        good, lora_mac_key=_corpus.test_field().lora_mac_key).parsed
+    lf = wire.LoraField.from_secret(secret)
+    return wire.encode_event_frame(
+        lora_mac_key=lf.lora_mac_key, flags=p.flags, field_tag=lf.field_tag,
+        src_node=p.src_node, packet_seq=p.packet_seq, ttl=p.ttl,
+        event_id=p.event_id if event_id is None else event_id,
+        event_type=p.event_type, priority=p.priority, hlc_ms=p.hlc_ms,
+        hlc_counter=p.hlc_counter, payload=p.payload).hex()
 
 
 # ── local B4 store fixtures (what db.ingest_frame would have written) ─────────
@@ -232,14 +251,36 @@ class SelectionTests(_Base):
         self.assertEqual(res.batch_size, 100)              # one request ≤ 100
 
 
-# ── §必修1: per-field source isolation ───────────────────────────────────────
+# ── §必修1(-2): per-field isolation + EVIDENCE-based legacy backfill ──────────
+def _corpus_event_id() -> str:
+    A = _corpus.test_field()
+    return wire.verify_lora_frame(
+        bytes.fromhex(_corpus.frame_by_name(_GOOD_SOS)["frame_hex"]),
+        lora_mac_key=A.lora_mac_key).parsed.event_id.hex()
+
+
 class FieldIsolationTests(_Base):
+    def _scope(self, event_id: str):
+        return self.lan.execute("SELECT field_id_hex FROM events WHERE event_id=?",
+                                (event_id,)).fetchone()["field_id_hex"]
+
+    def _ingest_legacy(self, *frames_and_fields) -> None:
+        """Ingest real ok frames through B4, then strip the scope B4 writes —
+        leaving canonical rows exactly as a pre-follow-up DB held them (NULL
+        field_id_hex + a real ok packet carrying the raw frame)."""
+        for frame_hex, fields in frames_and_fields:
+            db.ingest_frame(self.lan, fields,
+                            {"frame_hex": frame_hex, "last_hop_node_id": "NodeB"})
+        self.lan.execute("UPDATE events SET field_id_hex = NULL")
+        self.lan.commit()
+
     def _two_field_cloud(self):
         cloud, cfg, fidA, tokA = self.cloud()                  # corpus field = A
         fidB, _secretB = H.provision_field(cfg, name="Field B")
         tokB = H.set_gateway_sync_token(cfg, fidB)
         return cloud, cfg, fidA, tokA, fidB, tokB
 
+    # scoped selection (independent of backfill): each client only its own field.
     def test_two_fields_each_client_uploads_only_its_own(self) -> None:
         cloud, cfg, fidA, tokA, fidB, tokB = self._two_field_cloud()
         insert_event(self.lan, eid(1), first_seen_ms=1000, field_id_hex=fidA)
@@ -259,41 +300,69 @@ class FieldIsolationTests(_Base):
         self.assertEqual([e["event_id"] for e in a["events"]], [eid(1)])
         self.assertEqual([e["event_id"] for e in b["events"]], [eid(2)])
 
-    def test_legacy_null_row_multi_field_is_not_uploaded(self) -> None:
-        cloud, cfg, fidA, tokA, fidB, _tokB = self._two_field_cloud()
-        insert_event(self.lan, eid(1), first_seen_ms=1000, field_id_hex=None)
-        # multi-field gateway → backfill refuses to guess; row stays NULL.
+    # backfill 1: a legacy row is attributed to the field its OWN frame proves.
+    def test_legacy_backfilled_to_field_its_frame_proves(self) -> None:
+        A = _corpus.test_field()
+        self._ingest_legacy((frame_for(_corpus.test_field_secret()),
+                             {A.field_tag: A}))
+        cid = _corpus_event_id()
+        self.assertIsNone(self._scope(cid))                     # legacy NULL
         self.assertEqual(
-            cloudsync.backfill_legacy_field_scope(self.lan, [fidA, fidB]), 0)
-        self.assertIsNone(self.lan.execute(
-            "SELECT field_id_hex FROM events WHERE event_id = ?",
-            (eid(1),)).fetchone()["field_id_hex"])
-        # the configured client for A never mis-delivers the unattributable row.
-        rA = make_client(self.lan, cloud, fidA, tokA).run_once()
-        self.assertEqual(sum(r.accepted for r in rA), 0)
-        self.assertEqual(rA[-1].outcome, "idle")
+            cloudsync.backfill_legacy_field_scope(self.lan, {A.field_tag: A}), 1)
+        self.assertEqual(self._scope(cid), SCOPE_FID)           # → its own field
+        cloud, cfg, fid, token = self.cloud()
+        self.assertEqual(sum(r.accepted for r in
+                             make_client(self.lan, cloud, fid, token).run_once()), 1)
 
-    def test_single_field_legacy_backfill_then_syncs(self) -> None:
-        cloud, cfg, fid, token = self.cloud()                  # exactly one field
-        insert_event(self.lan, eid(1), first_seen_ms=1000, field_id_hex=None)
-        # before backfill the legacy NULL row is not selectable.
+    # backfill 2 (the core -2 fix): a row whose frame belongs to a field this
+    # gateway no longer hosts is NEVER re-attributed to the current field.
+    def test_legacy_frame_of_unhosted_field_stays_null_and_unsynced(self) -> None:
+        A = _corpus.test_field()                                # the row's TRUE field
+        self._ingest_legacy((frame_for(_corpus.test_field_secret()),
+                             {A.field_tag: A}))
+        secretB = secrets.token_bytes(32)
+        B = wire.LoraField.from_secret(secretB)                 # now-hosted field
+        # backfill sees A's field_tag, which B's mapping does not host → refuses.
         self.assertEqual(
-            make_client(self.lan, cloud, fid, token).sync_once().outcome, "idle")
-        # one hosted field ⇒ the assignment is unambiguous (not a guess).
+            cloudsync.backfill_legacy_field_scope(self.lan, {B.field_tag: B}), 0)
+        self.assertIsNone(self._scope(_corpus_event_id()))      # stays NULL
+        # a client for B never even sends the unattributable row (nothing scoped).
+        t = _StatusTransport(200, {"results": []})
+        res = make_client(self.lan, t, B.field_id.hex(), "tok").run_once()
+        self.assertEqual(t.calls, 0)
+        self.assertEqual(res[-1].outcome, "idle")
+
+    # backfill 3: two fields' legacy rows are split by field_tag, never crossed.
+    def test_two_fields_legacy_backfilled_per_field_tag(self) -> None:
+        A = _corpus.test_field()
+        secretB = secrets.token_bytes(32)
+        B = wire.LoraField.from_secret(secretB)
+        fields = {A.field_tag: A, B.field_tag: B}
+        b_eid = "bb" * 16
+        self._ingest_legacy(
+            (frame_for(_corpus.test_field_secret()), fields),               # A
+            (frame_for(secretB, event_id=bytes.fromhex(b_eid)), fields))    # B
         self.assertEqual(
-            cloudsync.backfill_legacy_field_scope(self.lan, [fid]), 1)
-        res = make_client(self.lan, cloud, fid, token).sync_once()
-        self.assertEqual((res.accepted, res.outcome), (1, "ok"))
+            cloudsync.backfill_legacy_field_scope(self.lan, fields), 2)
+        self.assertEqual(self._scope(_corpus_event_id()), A.field_id.hex())
+        self.assertEqual(self._scope(b_eid), B.field_id.hex())
+
+    # backfill 4: unparseable evidence (empty raw frame) keeps the row NULL.
+    def test_unresolvable_evidence_kept_null(self) -> None:
+        insert_event(self.lan, eid(7), first_seen_ms=1000, field_id_hex=None)
+        A = _corpus.test_field()
+        self.assertEqual(
+            cloudsync.backfill_legacy_field_scope(self.lan, {A.field_tag: A}), 0)
+        self.assertIsNone(self._scope(eid(7)))
 
     def test_backfill_skips_poison_null_row(self) -> None:
         # a NULL row with NO ok provenance must NOT be laundered into scope.
         insert_event(self.lan, eid(1), first_seen_ms=1000, field_id_hex=None,
                      status="mac_fail")
+        A = _corpus.test_field()
         self.assertEqual(
-            cloudsync.backfill_legacy_field_scope(self.lan, [SCOPE_FID]), 0)
-        self.assertIsNone(self.lan.execute(
-            "SELECT field_id_hex FROM events WHERE event_id = ?",
-            (eid(1),)).fetchone()["field_id_hex"])
+            cloudsync.backfill_legacy_field_scope(self.lan, {A.field_tag: A}), 0)
+        self.assertIsNone(self._scope(eid(1)))
 
 
 # ── 10, 11, 15: cursor persistence / resume / same-timestamp / advance ───────

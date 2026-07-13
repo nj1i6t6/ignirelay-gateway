@@ -8,12 +8,31 @@ EVENT frames become canonical rows, with the §5 compact columns decoded.
 
 from __future__ import annotations
 
+import secrets
 import sqlite3
 import unittest
 
 import _corpus
-from ignirelay_gateway import wire
+from ignirelay_gateway import keys, wire
 from ignirelay_gateway.db import ingest_frame, init_db
+
+
+def _reseal_for(secret: bytes, base_frame_hex: str, *,
+                event_id: bytes | None = None) -> str:
+    """Re-seal a decoded frame's params for a DIFFERENT field `secret` (verifies
+    `ok` against that field only), optionally overriding event_id. Used to model
+    a second field re-using an event_id (scope-collision) or a distinct legacy
+    row for another field."""
+    p = wire.verify_lora_frame(
+        bytes.fromhex(base_frame_hex),
+        lora_mac_key=_corpus.test_field().lora_mac_key).parsed
+    lf = wire.LoraField.from_secret(secret)
+    return wire.encode_event_frame(
+        lora_mac_key=lf.lora_mac_key, flags=p.flags, field_tag=lf.field_tag,
+        src_node=p.src_node, packet_seq=p.packet_seq, ttl=p.ttl,
+        event_id=p.event_id if event_id is None else event_id,
+        event_type=p.event_type, priority=p.priority, hlc_ms=p.hlc_ms,
+        hlc_counter=p.hlc_counter, payload=p.payload).hex()
 
 
 def _conn() -> sqlite3.Connection:
@@ -73,6 +92,37 @@ class IngestVerificationTests(unittest.TestCase):
         row = self.conn.execute("SELECT field_id_hex FROM events").fetchone()
         self.assertEqual(row["field_id_hex"],
                          keys.derive_field_id(_corpus.test_field_secret()).hex())
+
+    def test_legacy_null_scope_backfilled_on_verified_duplicate(self) -> None:
+        # §必修2: a legacy row (NULL scope) that is re-seen by a REAL verified
+        # duplicate gets its scope filled from THIS frame's matched field.
+        v = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")
+        ingest_frame(self.conn, self.fields, _rec(v["frame_hex"]))       # store
+        self.conn.execute("UPDATE events SET field_id_hex = NULL")       # legacy
+        self.conn.commit()
+        r = ingest_frame(self.conn, self.fields, _rec(v["frame_hex"], hop="NodeC"))
+        self.assertEqual(r.action, "dedupe")                            # verdict same
+        self.assertEqual(
+            self.conn.execute("SELECT field_id_hex FROM events").fetchone()[0],
+            keys.derive_field_id(_corpus.test_field_secret()).hex())
+
+    def test_scope_collision_keeps_first_canonical_and_logs(self) -> None:
+        # §必修2: a same-event_id frame that verifies for a DIFFERENT field must
+        # NOT move the canonical event between fields; keep the first, log it.
+        A = _corpus.test_field()
+        v = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")
+        ingest_frame(self.conn, self.fields, _rec(v["frame_hex"]))       # scope A
+        secretB = secrets.token_bytes(32)
+        B = wire.LoraField.from_secret(secretB)
+        b_frame = _reseal_for(secretB, v["frame_hex"])                   # same event_id
+        with self.assertLogs("ignirelay.gateway.db", level="WARNING") as cm:
+            r = ingest_frame(self.conn, {A.field_tag: A, B.field_tag: B},
+                             _rec(b_frame))
+        self.assertEqual(r.action, "dedupe")
+        self.assertEqual(                                               # A kept, not B
+            self.conn.execute("SELECT field_id_hex FROM events").fetchone()[0],
+            A.field_id.hex())
+        self.assertTrue(any("b4_scope_collision" in line for line in cm.output))
 
     def test_presence_stored_with_anon8_only(self) -> None:
         v = _corpus.frame_by_name("presence_flags00_ttl1")

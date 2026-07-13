@@ -236,12 +236,12 @@ def _cloud_sync_command(args, config_path: Path) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     conn = connect(_db_path(args, cfg))
     init_db(conn)
-    # E5-follow-up §必修1: legacy canonical rows stored before B4 wrote
-    # field_id_hex are NULL-scoped. Backfill them ONLY when a single hosted field
-    # makes the assignment unambiguous; a multi-field gateway leaves them NULL
-    # (skipped + logged) so nothing is ever mis-delivered to the configured field.
-    cloudsync.backfill_legacy_field_scope(
-        conn, list(cfg.field_verifiers().keys()))
+    # E5-follow-up §必修1 / -2: legacy canonical rows stored before B4 wrote
+    # field_id_hex are NULL-scoped. Backfill them from packet EVIDENCE — the
+    # field_tag in each row's stored ok frame, mapped through the hosted
+    # field_tag->LoraField table — never from "how many fields are configured".
+    # A row whose evidence is missing/unhosted/inconsistent stays NULL.
+    cloudsync.backfill_legacy_field_scope(conn, cfg.fields_by_tag())
     transport = cloudsync.build_http_transport(base_url)
     client = cloudsync.CloudSyncClient(
         conn, base_url=base_url, field_id_hex=fid, token=token,

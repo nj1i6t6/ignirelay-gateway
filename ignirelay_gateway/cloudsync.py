@@ -138,52 +138,95 @@ def eligible_events(conn: sqlite3.Connection, field_id_hex: str, after_seq: int,
     return [(r["_seq"], apistore.event_object(r)) for r in rows]
 
 
-# ── legacy field-scope backfill (E5-follow-up §必修1) ─────────────────────────
-def backfill_legacy_field_scope(conn: sqlite3.Connection,
-                                hosted_field_ids: list[str],
+# ── legacy field-scope backfill (E5-follow-up §必修1 / -2) ────────────────────
+def _field_tag_from_frame_hex(frame_hex: str) -> Optional[bytes]:
+    """The 4-byte LORA-WIRE field_tag (header bytes 2..5) of a stored raw frame,
+    or None if the hex is empty/odd/too short to carry a header. Same slice the
+    B4 receive path uses (`db._verify`)."""
+    try:
+        frame = bytes.fromhex(frame_hex or "")
+    except ValueError:
+        return None
+    if len(frame) < 6:
+        return None
+    return frame[2:6]
+
+
+def _scope_from_ok_evidence(conn: sqlite3.Connection, event_id: str,
+                            fields_by_tag: dict) -> tuple[Optional[str], str]:
+    """Resolve one legacy row's true field from its B4 packet evidence.
+
+    Parses the `field_tag` out of the raw frame of EVERY `ok` sighting of this
+    event and maps it through the *currently hosted* `field_tag -> LoraField`
+    table. Returns `(field_id_hex, "resolved")` only when there is ≥1 `ok`
+    sighting AND every `ok` sighting parses to a hosted field AND they all agree
+    on the same field. Otherwise returns `(None, reason)` — the row stays NULL.
+    No guessing: a missing/garbled frame, a tag this gateway does not host, or two
+    sightings pointing at different fields all keep the row unscoped."""
+    sightings = conn.execute(
+        "SELECT raw_frame_hex FROM packet_logs WHERE event_id = ? AND "
+        "security_check_status = 'ok'", (event_id,)).fetchall()
+    if not sightings:
+        return None, "no-ok-provenance"
+    resolved: set[str] = set()
+    for s in sightings:
+        tag = _field_tag_from_frame_hex(s["raw_frame_hex"])
+        if tag is None:
+            return None, "unparseable-frame"
+        lf = fields_by_tag.get(tag)
+        if lf is None:
+            return None, "unknown-field-tag"
+        resolved.add(lf.field_id.hex())
+    if len(resolved) != 1:
+        return None, "field-tag-conflict"
+    return next(iter(resolved)), "resolved"
+
+
+def backfill_legacy_field_scope(conn: sqlite3.Connection, fields_by_tag: dict,
                                 *, logger: Optional[logging.Logger] = None) -> int:
-    """Assign `field_id_hex` to pre-follow-up canonical rows that predate the B4
-    scope write (they were stored with `field_id_hex IS NULL`).
+    """Assign `field_id_hex` to pre-follow-up canonical rows stored before B4
+    wrote the scope (`field_id_hex IS NULL`), driven ENTIRELY by packet evidence.
 
-    This is safe ONLY when it introduces no guesswork:
+    For each NULL row that carries an `ok` provenance, the true field is derived
+    from the `field_tag` in the stored raw frame of its `ok` sighting(s) and must
+    map, uniquely and consistently, to a currently hosted field (see
+    `_scope_from_ok_evidence`). Only then is the row backfilled to that public
+    `field_id_hex`.
 
-    - **Exactly one hosted field** → every B4-`ok` canonical row provably belongs
-      to it (a frame cannot reach `security_check_status='ok'` without matching
-      that field's LoRa MAC key), so its `field_id_hex` is backfilled to that one
-      field. Only rows carrying an `ok` provenance are touched — a poisoned NULL
-      row (no `ok` sighting) is left NULL and therefore stays un-syncable.
-    - **Zero or multiple hosted fields** → the field of a NULL row cannot be
-      determined uniquely, so NOTHING is backfilled. The rows stay NULL (the
-      scoped selection excludes them, so they are never mis-delivered) and a
-      structured line records that they were skipped. The gateway never guesses.
+    A row is left NULL (and a structured line records why) when the evidence is
+    missing/garbled, points at an unhosted `field_tag`, or is inconsistent — so a
+    gateway that once served field A and was later re-keyed to field B never
+    mis-attributes A's old rows to B (E5-follow-up-2 §必修1). The former
+    "exactly one hosted field ⇒ assign everything to it" fallback is gone: the
+    number of configured fields is never used as a substitute for evidence.
 
-    Returns the number of rows backfilled.
+    `fields_by_tag` is `cfg.fields_by_tag()` (field_tag -> LoraField). Returns the
+    number of rows backfilled.
     """
     log = logger or logging.getLogger(LOGGER_NAME)
-    ids = sorted(set(hosted_field_ids))
-    n_null = conn.execute(
-        "SELECT COUNT(*) FROM events WHERE field_id_hex IS NULL AND event_id IN "
-        "(SELECT event_id FROM packet_logs WHERE security_check_status = 'ok')"
-    ).fetchone()[0]
-    if len(ids) != 1:
-        if n_null:
+    rows = conn.execute(
+        "SELECT DISTINCT e.event_id FROM events e WHERE e.field_id_hex IS NULL "
+        "AND EXISTS (SELECT 1 FROM packet_logs p WHERE p.event_id = e.event_id "
+        "AND p.security_check_status = 'ok')").fetchall()
+    applied = skipped = 0
+    for r in rows:
+        event_id = r["event_id"]
+        fid, reason = _scope_from_ok_evidence(conn, event_id, fields_by_tag)
+        if fid is None:
+            skipped += 1
             log.info(json.dumps({
-                "action": "cloud_sync_backfill", "applied": 0,
-                "skipped_null": n_null, "hosted_field_count": len(ids),
-                "reason": "ambiguous-field-not-backfilled",
-            }, sort_keys=True))
-        return 0
-    cur = conn.execute(
-        "UPDATE events SET field_id_hex = ? WHERE field_id_hex IS NULL AND "
-        "event_id IN (SELECT event_id FROM packet_logs WHERE "
-        "security_check_status = 'ok')", (ids[0],))
+                "action": "cloud_sync_backfill_skip", "event_id": event_id,
+                "reason": reason}, sort_keys=True))
+            continue
+        conn.execute(
+            "UPDATE events SET field_id_hex = ? WHERE event_id = ? AND "
+            "field_id_hex IS NULL", (fid, event_id))
+        applied += 1
     conn.commit()
-    applied = cur.rowcount
-    if applied:
+    if applied or skipped:
         log.info(json.dumps({
             "action": "cloud_sync_backfill", "applied": applied,
-            "field_id_hex": ids[0], "reason": "single-hosted-field",
-        }, sort_keys=True))
+            "skipped": skipped}, sort_keys=True))
     return applied
 
 

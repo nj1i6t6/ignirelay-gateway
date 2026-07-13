@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,6 +29,9 @@ from . import wire
 from .wire import LoraField
 
 DEFAULT_DB = Path("data/gateway.sqlite")
+
+# Only emits on the rare scope-collision path (§必修2); no hot-path logging.
+_LOG = logging.getLogger("ignirelay.gateway.db")
 
 # events columns added by B4 (decoded from the §5 compact payload) and E3 (cloud
 # form: per-field scoping + provenance + raw envelope audit — additive, NULL on
@@ -268,8 +272,12 @@ def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
     compact = wire.decode_compact(parsed.event_type, parsed.payload)
     payload_json = json.dumps(compact.decoded, sort_keys=True)
 
+    # The public field this frame provably belongs to. Verification succeeded
+    # (reason is None), so `matched` is the hosted field whose lora_mac_key
+    # authenticated the mac8 — the exact hosting field, not an inference.
+    matched_fid = matched.field_id.hex() if matched is not None else None
     exists = conn.execute(
-        "SELECT 1 FROM events WHERE event_id = ?", (event_id,)
+        "SELECT field_id_hex FROM events WHERE event_id = ?", (event_id,)
     ).fetchone()
 
     if exists:
@@ -279,15 +287,29 @@ def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
             "WHERE event_id = ?",
             (seen_at, last_hop, event_id),
         )
+        # E5-follow-up-2 §必修2: a real verified duplicate lets us fill the scope
+        # of a legacy row that predates the B4 field_id_hex write — but ONLY from
+        # THIS frame's matched field, ONLY while the scope is still NULL, and
+        # NEVER overwriting an existing scope. A same-event_id frame verifying for
+        # a DIFFERENT field is a scope collision: keep the first canonical scope
+        # and log it (a canonical event is never silently moved between fields).
+        if matched_fid is not None:
+            existing_scope = exists["field_id_hex"]
+            if existing_scope is None:
+                conn.execute(
+                    "UPDATE events SET field_id_hex = ? WHERE event_id = ? "
+                    "AND field_id_hex IS NULL", (matched_fid, event_id))
+            elif existing_scope != matched_fid:
+                _LOG.warning(json.dumps({
+                    "action": "b4_scope_collision", "event_id": event_id,
+                    "existing_field_id_hex": existing_scope,
+                    "matched_field_id_hex": matched_fid}, sort_keys=True))
     else:
         action, route_reason = "store", "canonical-event"
-        # E5-follow-up §必修1: scope the canonical row to the public field this
-        # frame provably belongs to. A frame only reaches here (reason is None)
-        # after its mac8 authenticated against `matched.lora_mac_key`, so
-        # `matched.field_id` is the exact hosting field — not an inference. This
-        # is additive metadata: LAN reads pass field_id_hex=None and never filter
-        # on it (apistore._field_clause), so the C1 read shape is unchanged.
-        field_id_hex = matched.field_id.hex() if matched is not None else None
+        # E5-follow-up §必修1: scope the canonical row to the field above. This is
+        # additive metadata: LAN reads pass field_id_hex=None and never filter on
+        # it (apistore._field_clause), so the C1 read shape is unchanged.
+        field_id_hex = matched_fid
         conn.execute(
             """
             INSERT INTO events (

@@ -8,25 +8,33 @@ implemented here.
 
 Hard invariants (E1 sign-off deviation #2, master plan E5):
 
-- **Only B4-verified `ok` records are ever uploaded.** The selection is a
-  defensive DB filter (`eligible_events`): a canonical `events` row is eligible
-  only if its `packet_logs` provenance says `security_check_status='ok'` and it
-  carries no non-`ok` provenance. A row hand-poisoned into `events` with a
-  `mac_fail`/`crc_fail`/… status (or no provenance at all) is silently skipped —
-  the client never re-runs or rewrites B4 verification, it only trusts what B4
-  already recorded.
+- **Only this field's B4-verified `ok` records are ever uploaded.** The selection
+  is a defensive DB filter (`eligible_events`): a canonical `events` row is
+  eligible only if it is scoped to the target field (`field_id_hex` written by B4
+  at store time) AND its `packet_logs` provenance carries at least one
+  `security_check_status='ok'` sighting. A later bad-MAC/bad-CRC copy of the same
+  event does not revoke the earlier success (§必修2). A row hand-poisoned into
+  `events` with only a non-`ok` status (or no provenance at all), or one belonging
+  to a different field, is silently skipped — the client never re-runs or rewrites
+  B4 verification, it only trusts what B4 already recorded, and it never ships a
+  row to a field it cannot prove the row belongs to (§必修1).
 - **Persistent, resumable cursor.** Progress is a per-(cloud target, field) high
   water mark stored in SQLite (`cloud_sync_cursor`), keyed by the source event's
   monotonic insertion sequence (`events.rowid`). Insertion order is strictly
   increasing and append-only here, so it handles equal timestamps and never skips
   a late-arriving event (a frame received later gets a higher rowid, above the
   cursor). A restart resumes from the persisted cursor — no full re-send.
-- **Idempotent, back-pressure-safe delivery.** Only `accepted`/`duplicate`
-  results advance the cursor, and only over the contiguous confirmed prefix. Any
-  transport error, `401`/`429`/`5xx`, malformed/short response, or a per-item
-  `rejected` (incl. the recoverable `field-not-active`) leaves the cursor where
-  it is and enters bounded exponential backoff with jitter, so nothing is lost
-  and a wrong token cannot spin a hot retry loop.
+- **Idempotent, back-pressure-safe delivery.** The cursor advances over a batch
+  ONLY when the whole response is trustworthy and every item is `accepted`/
+  `duplicate` (§必修3): the response length must match, every item must be a dict
+  with a known status, and every `accepted`/`duplicate` must echo the exact
+  event_id sent at that position. Any structural anomaly (wrong count, non-dict,
+  unknown status, missing/mismatched event_id), any per-item `rejected` (incl. the
+  recoverable `field-not-active`), any transport error, or a `401`/`429`/`5xx`
+  leaves the cursor exactly where it is and enters bounded exponential backoff
+  with jitter. Nothing is lost, event_id idempotency makes the resend safe
+  (previously-accepted items return `duplicate`), and a wrong token cannot spin a
+  hot retry loop.
 
 The `gateway_sync_token` is a secret: it is read only from the mode-600 config /
 env (config.py), presented solely in the `Authorization` header, and never
@@ -93,36 +101,90 @@ def write_cursor(conn: sqlite3.Connection, base_url: str, field_id_hex: str,
     conn.commit()
 
 
-# ── defensive B4-`ok`-only selection ─────────────────────────────────────────
+# ── field-scoped, defensive B4-`ok`-only selection ───────────────────────────
 # Reuses apistore's exact event-object column set so `apistore.event_object`
 # maps each row to the C1 §8.2 shape the gateway-sync endpoint expects. `rowid`
-# is the monotonic insertion sequence (see module docstring). A row is eligible
-# only if B4 recorded an `ok` packet-log provenance for it AND recorded no
-# non-`ok` provenance — a poisoned/unverified canonical row is excluded.
+# is the monotonic insertion sequence (see module docstring).
+#
+# A row is eligible only if:
+#   • it is scoped to the target field (`e.field_id_hex = ?`) — E5-follow-up
+#     §必修1: a canonical row that is not provably this field's (incl. a legacy
+#     NULL row) is NEVER shipped to the configured cloud field; and
+#   • B4 recorded at least one `ok` packet-log provenance for it — E5-follow-up
+#     §必修2: a single successful B4 verification is the trust anchor and a *later*
+#     bad-MAC/bad-CRC sighting of the same event_id does not revoke it. A row with
+#     only non-`ok` provenance (or none at all) has no `ok` sighting and is still
+#     excluded, so a hand-poisoned canonical row never syncs.
 _ELIGIBLE_SQL = f"""
     SELECT e.rowid AS _seq, {apistore._EVENT_COLS}
     FROM events e
     WHERE e.rowid > ?
+      AND e.field_id_hex = ?
       AND EXISTS (
             SELECT 1 FROM packet_logs p
             WHERE p.event_id = e.event_id AND p.security_check_status = 'ok')
-      AND NOT EXISTS (
-            SELECT 1 FROM packet_logs p
-            WHERE p.event_id = e.event_id
-              AND p.security_check_status IS NOT NULL
-              AND p.security_check_status <> 'ok')
     ORDER BY e.rowid ASC
     LIMIT ?
 """
 
 
-def eligible_events(conn: sqlite3.Connection, after_seq: int,
+def eligible_events(conn: sqlite3.Connection, field_id_hex: str, after_seq: int,
                     limit: int) -> list[tuple[int, dict]]:
-    """The next ≤`limit` B4-`ok` canonical events with `rowid > after_seq`,
-    oldest first, each mapped to the C1 §8.2 event object. Returns
-    `[(seq, event_object), …]`."""
-    rows = conn.execute(_ELIGIBLE_SQL, (after_seq, limit)).fetchall()
+    """The next ≤`limit` B4-`ok` canonical events for `field_id_hex` with
+    `rowid > after_seq`, oldest first, each mapped to the C1 §8.2 event object.
+    Returns `[(seq, event_object), …]`. The field scope is mandatory (E5-follow-up
+    §必修1): only rows provably belonging to this field are ever selected."""
+    rows = conn.execute(_ELIGIBLE_SQL, (after_seq, field_id_hex, limit)).fetchall()
     return [(r["_seq"], apistore.event_object(r)) for r in rows]
+
+
+# ── legacy field-scope backfill (E5-follow-up §必修1) ─────────────────────────
+def backfill_legacy_field_scope(conn: sqlite3.Connection,
+                                hosted_field_ids: list[str],
+                                *, logger: Optional[logging.Logger] = None) -> int:
+    """Assign `field_id_hex` to pre-follow-up canonical rows that predate the B4
+    scope write (they were stored with `field_id_hex IS NULL`).
+
+    This is safe ONLY when it introduces no guesswork:
+
+    - **Exactly one hosted field** → every B4-`ok` canonical row provably belongs
+      to it (a frame cannot reach `security_check_status='ok'` without matching
+      that field's LoRa MAC key), so its `field_id_hex` is backfilled to that one
+      field. Only rows carrying an `ok` provenance are touched — a poisoned NULL
+      row (no `ok` sighting) is left NULL and therefore stays un-syncable.
+    - **Zero or multiple hosted fields** → the field of a NULL row cannot be
+      determined uniquely, so NOTHING is backfilled. The rows stay NULL (the
+      scoped selection excludes them, so they are never mis-delivered) and a
+      structured line records that they were skipped. The gateway never guesses.
+
+    Returns the number of rows backfilled.
+    """
+    log = logger or logging.getLogger(LOGGER_NAME)
+    ids = sorted(set(hosted_field_ids))
+    n_null = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE field_id_hex IS NULL AND event_id IN "
+        "(SELECT event_id FROM packet_logs WHERE security_check_status = 'ok')"
+    ).fetchone()[0]
+    if len(ids) != 1:
+        if n_null:
+            log.info(json.dumps({
+                "action": "cloud_sync_backfill", "applied": 0,
+                "skipped_null": n_null, "hosted_field_count": len(ids),
+                "reason": "ambiguous-field-not-backfilled",
+            }, sort_keys=True))
+        return 0
+    cur = conn.execute(
+        "UPDATE events SET field_id_hex = ? WHERE field_id_hex IS NULL AND "
+        "event_id IN (SELECT event_id FROM packet_logs WHERE "
+        "security_check_status = 'ok')", (ids[0],))
+    conn.commit()
+    applied = cur.rowcount
+    if applied:
+        log.info(json.dumps({
+            "action": "cloud_sync_backfill", "applied": applied,
+            "field_id_hex": ids[0], "reason": "single-hosted-field",
+        }, sort_keys=True))
+    return applied
 
 
 # ── bounded exponential backoff (injectable rng) ─────────────────────────────
@@ -215,7 +277,8 @@ class CloudSyncClient:
     # -- one batch -------------------------------------------------------------
     def sync_once(self) -> SyncBatchResult:
         cursor_before = read_cursor(self._conn, self._base_url, self._fid)
-        rows = eligible_events(self._conn, cursor_before, self._batch_size)
+        rows = eligible_events(self._conn, self._fid, cursor_before,
+                               self._batch_size)
         if not rows:
             self._backoff.reset()
             return self._emit(SyncBatchResult(
@@ -249,51 +312,65 @@ class CloudSyncClient:
             results = body["results"]
         except Exception:   # noqa: BLE001
             return self._fail("malformed_response", batch_size, cursor_before, latency)
+
+        # ── response trust gate (E5-follow-up §必修3) ─────────────────────────
+        # The cursor is a promise that everything ≤ it is durably in the cloud.
+        # We only keep that promise if the WHOLE batch's response is trustworthy:
+        # exact count, every item a dict with a known status, and every
+        # accepted/duplicate item carrying the event_id we actually sent at that
+        # position. Any structural anomaly (wrong count, non-dict, unknown status,
+        # missing/mismatched event_id) means we cannot trust the mapping at all —
+        # advance nothing, keep the whole batch, and back off. Idempotency
+        # (event_id) makes the resend safe: an already-stored event returns
+        # `duplicate` next time.
         if not isinstance(results, list) or len(results) != batch_size:
-            # Count mismatch / wrong shape ⇒ we cannot trust the per-item mapping;
-            # advance nothing, keep the whole batch for resend (§ requirement 14).
             return self._fail("malformed_response", batch_size, cursor_before, latency)
 
+        outbound_ids = [obj["event_id"] for obj in events]
         accepted = duplicate = rejected = 0
-        prefix = 0
-        prefix_open = True
         for i, r in enumerate(results):
-            st = r.get("status") if isinstance(r, dict) else None
+            if not isinstance(r, dict):
+                return self._fail("malformed_response", batch_size,
+                                  cursor_before, latency)
+            st = r.get("status")
             if st == "accepted":
                 accepted += 1
             elif st == "duplicate":
                 duplicate += 1
             elif st == "rejected":
                 rejected += 1
-            # Only accepted/duplicate count as "cloud holds it" and may advance
-            # the cursor — and only as an unbroken prefix from the batch start.
-            if prefix_open and st in ("accepted", "duplicate"):
-                prefix = i + 1
+                continue                       # rejected carries a reason, no id
             else:
-                prefix_open = False
+                # unknown / missing status ⇒ untrustworthy response.
+                return self._fail("malformed_response", batch_size,
+                                  cursor_before, latency)
+            # accepted/duplicate MUST echo the exact event_id we sent here.
+            if r.get("event_id") != outbound_ids[i]:
+                return self._fail("malformed_response", batch_size,
+                                  cursor_before, latency)
 
-        if prefix > 0:
-            new_cursor = seqs[prefix - 1]
+        if rejected == 0:
+            # Every item is durably held by the cloud (accepted or duplicate):
+            # advance the cursor over the whole batch.
+            new_cursor = seqs[batch_size - 1]
             write_cursor(self._conn, self._base_url, self._fid, new_cursor,
                          self._now_ms())
-        else:
-            new_cursor = cursor_before
-
-        if prefix == batch_size:
             self._backoff.reset()
             return self._emit(SyncBatchResult(
                 "ok", batch_size, accepted, duplicate, rejected, latency,
-                cursor_before, new_cursor, prefix,
+                cursor_before, new_cursor, batch_size,
                 batch_size == self._batch_size, 0, 0.0))
 
-        # Partial: some items were not accepted/duplicate (rejected/unknown).
-        # Keep the remainder for resend and back off (field-not-active recovers
-        # when the field re-activates; a stuck malformed item is retried, never
-        # silently dropped).
+        # At least one item was rejected. A reject is recoverable (a whole-field
+        # `field-not-active` clears when the owner re-activates; a shape reject
+        # should never happen from our own selection but must not be dropped), so
+        # we advance NOTHING for this batch, back off, and resend. The accepted
+        # items in the same batch come back `duplicate` on the retry (idempotent),
+        # so blocking on the reject loses nothing.
         backoff_s = self._backoff.next_delay()
         return self._emit(SyncBatchResult(
             "partial", batch_size, accepted, duplicate, rejected, latency,
-            cursor_before, new_cursor, prefix, False,
+            cursor_before, cursor_before, 0, False,
             self._backoff.fail_count, backoff_s))
 
     def _fail(self, outcome: str, batch_size: int, cursor_before: int,

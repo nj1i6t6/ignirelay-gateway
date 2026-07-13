@@ -26,10 +26,11 @@ from ignirelay_gateway.db import (
 )
 
 
-def _conn() -> sqlite3.Connection:
+def _conn(tc: unittest.TestCase) -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     init_db(conn)
+    tc.addCleanup(conn.close)   # close the in-memory conn (no ResourceWarning)
     return conn
 
 
@@ -38,7 +39,7 @@ class GatewayDedupeTests(unittest.TestCase):
         self.fields = _corpus.test_fields_by_tag()
 
     def test_same_event_id_keeps_one_canonical_event_and_two_logs(self) -> None:
-        conn = _conn()
+        conn = _conn(self)
         frame = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")["frame_hex"]
         self.assertEqual(
             ingest_frame(conn, self.fields,
@@ -55,7 +56,7 @@ class GatewayDedupeTests(unittest.TestCase):
             conn.execute("SELECT COUNT(*) FROM packet_logs").fetchone()[0], 2)
 
     def test_failed_frame_logs_without_canonical_event(self) -> None:
-        conn = _conn()
+        conn = _conn(self)
         ttl0 = _corpus.negative_by_name("ttl_zero")["frame_hex"]
         r = ingest_frame(conn, self.fields,
                          {"frame_hex": ttl0, "last_hop_node_id": "NodeB"})
@@ -66,7 +67,7 @@ class GatewayDedupeTests(unittest.TestCase):
             conn.execute("SELECT COUNT(*) FROM packet_logs").fetchone()[0], 1)
 
     def test_jsonl_ingest_to_sqlite_then_export(self) -> None:
-        conn = _conn()
+        conn = _conn(self)
         results = ingest_frames_jsonl(
             conn, self.fields, Path("fake_packets/lab_integration.jsonl"))
         self.assertEqual([r.action for r in results], ["store", "dedupe", "drop"])
@@ -89,7 +90,7 @@ class GatewayDedupeTests(unittest.TestCase):
             self.assertIn("anon8", csv_path.read_text(encoding="utf-8"))
 
     def test_negative_fixture_yields_no_canonical_events(self) -> None:
-        conn = _conn()
+        conn = _conn(self)
         results = ingest_frames_jsonl(
             conn, self.fields, Path("fake_packets/negative_frames.jsonl"))
         self.assertTrue(all(r.action == "drop" for r in results))

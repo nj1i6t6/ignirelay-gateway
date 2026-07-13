@@ -236,6 +236,12 @@ def _cloud_sync_command(args, config_path: Path) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     conn = connect(_db_path(args, cfg))
     init_db(conn)
+    # E5-follow-up §必修1: legacy canonical rows stored before B4 wrote
+    # field_id_hex are NULL-scoped. Backfill them ONLY when a single hosted field
+    # makes the assignment unambiguous; a multi-field gateway leaves them NULL
+    # (skipped + logged) so nothing is ever mis-delivered to the configured field.
+    cloudsync.backfill_legacy_field_scope(
+        conn, list(cfg.field_verifiers().keys()))
     transport = cloudsync.build_http_transport(base_url)
     client = cloudsync.CloudSyncClient(
         conn, base_url=base_url, field_id_hex=fid, token=token,

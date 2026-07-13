@@ -199,8 +199,16 @@ def _hdr_view(frame: bytes) -> tuple[int, int]:
 
 
 def _verify(frame: bytes, fields: dict[bytes, LoraField],
-            local_est_ms: Optional[int]) -> tuple[Optional[str], Any]:
-    """Run §8 against the frame's hosted field key. Returns (reason, parsed).
+            local_est_ms: Optional[int]
+            ) -> tuple[Optional[str], Any, Optional[LoraField]]:
+    """Run §8 against the frame's hosted field key. Returns
+    (reason, parsed, matched_field).
+
+    `matched_field` is the hosted `LoraField` whose `lora_mac_key` authenticated
+    the frame — non-None whenever verification succeeds (`reason is None`), so the
+    caller can scope the canonical row to that field's public `field_id_hex`
+    (E5-follow-up §必修1). It is pure additive metadata: it is read *after* the
+    verdict and never influences the CRC/MAC/ttl/hlc decision or its reason.
 
     If the frame's field_tag is not hosted, key-independent structural/CRC checks
     still classify it; reaching the MAC step (which we cannot authenticate)
@@ -215,14 +223,14 @@ def _verify(frame: bytes, fields: dict[bytes, LoraField],
             frame, lora_mac_key=lf.lora_mac_key, local_est_ms=local_est_ms,
             seen_event_ids=None,
         )
-        return res.reason, res.parsed
+        return res.reason, res.parsed, lf
     res = wire.verify_lora_frame(
         frame, lora_mac_key=b"\x00" * 32, local_est_ms=local_est_ms,
         seen_event_ids=None,
     )
     if res.reason in (None, "mac-mismatch"):
-        return "unknown-field-tag", None
-    return res.reason, None
+        return "unknown-field-tag", None, None
+    return res.reason, None, None
 
 
 def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
@@ -239,7 +247,7 @@ def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
                          "malformed", "invalid-hex", frame_hex)
 
     packet_seq, ttl = _hdr_view(frame)
-    reason, parsed = _verify(frame, fields, local_est)
+    reason, parsed, matched = _verify(frame, fields, local_est)
     status = wire.security_status(reason)
 
     # Verification failed → packet_logs only; NEVER touches `events`.
@@ -273,19 +281,28 @@ def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
         )
     else:
         action, route_reason = "store", "canonical-event"
+        # E5-follow-up §必修1: scope the canonical row to the public field this
+        # frame provably belongs to. A frame only reaches here (reason is None)
+        # after its mac8 authenticated against `matched.lora_mac_key`, so
+        # `matched.field_id` is the exact hosting field — not an inference. This
+        # is additive metadata: LAN reads pass field_id_hex=None and never filter
+        # on it (apistore._field_clause), so the C1 read shape is unchanged.
+        field_id_hex = matched.field_id.hex() if matched is not None else None
         conn.execute(
             """
             INSERT INTO events (
                 event_id, event_type, priority, first_seen_at, last_seen_at,
                 source_node_id, last_hop_node_id, expires_at_ms, replay_epoch,
-                payload_json, anon8, safety_state, lat_1e7, lng_1e7, acc_m
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                payload_json, anon8, safety_state, lat_1e7, lng_1e7, acc_m,
+                field_id_hex
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event_id, type_label, prio_label, seen_at, seen_at,
                 f"node-{parsed.src_node}", last_hop, None, None,
                 payload_json, compact.anon8, compact.safety_state,
                 compact.lat_1e7, compact.lng_1e7, compact.acc_m,
+                field_id_hex,
             ),
         )
 

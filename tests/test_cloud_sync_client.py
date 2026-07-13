@@ -2,10 +2,20 @@
 
 Covers the E1 sign-off hard DoD (only B4-verified `ok` records sync; unverified
 records never leave the box) plus the client reliability contract: persistent
-resumable cursor, same-timestamp safety, idempotence, contiguous-prefix advance,
-bounded backoff on every failure class (transport/401/429/5xx/partial/short),
-metrics logging without the token, and a real HTTP boundary against a fake cloud
-(FastAPI TestClient)."""
+resumable cursor, same-timestamp safety, idempotence, bounded backoff on every
+failure class, metrics logging without the token, and a real HTTP boundary
+against a fake cloud (FastAPI TestClient).
+
+E5-follow-up adds:
+- §必修1 per-field source isolation: selection is scoped to the target field's
+  public `field_id_hex`; a row belonging to another field (or a legacy NULL row
+  that cannot be attributed) is never shipped to the configured cloud field.
+- §必修2 mixed provenance: one `ok` sighting is the trust anchor; a later
+  bad-MAC/bad-CRC copy of the same event_id does not revoke it.
+- §必修3 response trust gate: the cursor advances only when the whole batch's
+  response is trustworthy (exact count, known statuses, per-item event_id echo)
+  and nothing was rejected; any anomaly/reject retains the cursor and backs off.
+"""
 
 from __future__ import annotations
 
@@ -15,9 +25,14 @@ import threading
 import unittest
 from pathlib import Path
 
-from ignirelay_gateway import apistore, cloudsync, db
+from ignirelay_gateway import apistore, cloudsync, db, keys
 
+import _corpus
 import _cloudhelp as H
+
+# The single corpus field id used throughout: the value B4 now writes as scope
+# and the value `self.cloud()` provisions — one consistent public field_id_hex.
+SCOPE_FID = keys.derive_field_id(_corpus.test_field_secret()).hex()
 
 
 # ── local B4 store fixtures (what db.ingest_frame would have written) ─────────
@@ -25,12 +40,14 @@ def insert_event(conn, event_id: str, *, first_seen_ms: int,
                  last_seen_ms: int | None = None, status: str = "ok",
                  with_packet_log: bool = True, event_type: str = "SOS",
                  priority: str = "SOS_RED", anon8: str | None = "a3f29c01b2c3d4e5",
-                 safety_state: int | None = 4) -> None:
+                 safety_state: int | None = 4,
+                 field_id_hex: str | None = SCOPE_FID) -> None:
     """Insert one canonical `events` row plus its B4 provenance packet-log.
 
     `status="ok"` + `with_packet_log=True` = a genuine B4-verified event (eligible
     to sync). `status="mac_fail"` or `with_packet_log=False` = a canonical row that
-    was NOT verified (hand-poisoned) — the defensive filter must skip it."""
+    was NOT verified (hand-poisoned) — the defensive filter must skip it.
+    `field_id_hex=None` = a legacy pre-follow-up row (unscoped)."""
     first_iso = apistore.ms_to_iso(first_seen_ms)
     last_iso = apistore.ms_to_iso(last_seen_ms if last_seen_ms is not None
                                   else first_seen_ms)
@@ -38,18 +55,25 @@ def insert_event(conn, event_id: str, *, first_seen_ms: int,
         """INSERT INTO events (event_id, event_type, priority, first_seen_at,
            last_seen_at, source_node_id, last_hop_node_id, expires_at_ms,
            replay_epoch, payload_json, anon8, safety_state, lat_1e7, lng_1e7,
-           acc_m) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           acc_m, field_id_hex) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (event_id, event_type, priority, first_iso, last_iso, "node-1", "NodeB",
          None, None, json.dumps({"safety": safety_state}), anon8, safety_state,
-         241583721, 1206849316, 35))
+         241583721, 1206849316, 35, field_id_hex))
     if with_packet_log:
-        conn.execute(
-            """INSERT INTO packet_logs (event_id, packet_seq, received_at, src,
-               dst, last_hop_node_id, priority, ttl, security_check_status,
-               security_check_reason, raw_frame_hex, action, reason)
-               VALUES (?,0,?,?,'Gateway',?,?,0,?,?,'','store','canonical-event')""",
-            (event_id, first_iso, "NodeB", "NodeB", priority, status,
-             "accepted" if status == "ok" else status))
+        add_sighting(conn, event_id, status, received_ms=first_seen_ms)
+    conn.commit()
+
+
+def add_sighting(conn, event_id: str, status: str, *, received_ms: int = 0) -> None:
+    """Append one packet-log provenance sighting for `event_id` (used to model a
+    later bad-MAC/bad-CRC copy of an already-`ok` canonical event, §必修2)."""
+    conn.execute(
+        """INSERT INTO packet_logs (event_id, packet_seq, received_at, src, dst,
+           last_hop_node_id, priority, ttl, security_check_status,
+           security_check_reason, raw_frame_hex, action, reason)
+           VALUES (?,0,?,?,'Gateway',?,'SOS_RED',0,?,?,'','drop',?)""",
+        (event_id, apistore.ms_to_iso(received_ms), "NodeB", "NodeB", status,
+         "accepted" if status == "ok" else status, status))
     conn.commit()
 
 
@@ -76,6 +100,26 @@ class _StatusTransport:
     def post(self, url, json=None, headers=None):  # noqa: A002
         self.calls += 1
         return self._resp
+
+
+class _EchoTransport:
+    """200 whose results[] is scripted per index from the outbound events, so a
+    test can echo (or deliberately corrupt) the per-item event_id. `mk(i,
+    outbound_event_id) -> result dict`; `count` overrides the results length to
+    model a short/extra response."""
+
+    def __init__(self, mk, *, count=None):
+        self._mk = mk
+        self._count = count
+        self.calls = 0
+
+    def post(self, url, json=None, headers=None):  # noqa: A002
+        self.calls += 1
+        outbound = [e["event_id"] for e in (json or {}).get("events", [])]
+        n = self._count if self._count is not None else len(outbound)
+        results = [self._mk(i, outbound[i] if i < len(outbound) else None)
+                   for i in range(n)]
+        return _Resp(200, {"results": results})
 
 
 class _RaisingTransport:
@@ -115,6 +159,7 @@ class _Base(unittest.TestCase):
     def cloud(self, sub="cloud", active=True):
         client, cfg, fid, _secret = H.build(Path(self._tmp.name) / sub,
                                              provision_active=active)
+        assert fid == SCOPE_FID          # corpus field == the id B4 scopes rows to
         token = H.set_gateway_sync_token(cfg, fid)
         self.addCleanup(client.close)
         return client, cfg, fid, token
@@ -127,7 +172,6 @@ class _Base(unittest.TestCase):
 class SelectionTests(_Base):
     def test_only_ok_records_sync_real_b4_stream(self) -> None:
         # Drive the REAL B4 path: a mixed LoRa stream (bad-mac, good, bad-crc).
-        import _corpus
         fields = _corpus.test_fields_by_tag()
         good = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")["frame_hex"]
         bad_mac = _corpus.negative_by_name("bad_mac")["frame_hex"]
@@ -146,9 +190,11 @@ class SelectionTests(_Base):
         self.assertEqual(sum(r.rejected for r in results), 0)
 
     def test_poisoned_non_ok_row_never_uploaded(self) -> None:
-        insert_event(self.lan, eid(1), first_seen_ms=1000)                    # ok
+        # all three are scoped to the SAME field, so ONLY the provenance filter
+        # (not the field scope) is what excludes the poison rows.
+        insert_event(self.lan, eid(1), first_seen_ms=1000)                     # ok
         insert_event(self.lan, eid(2), first_seen_ms=2000, status="mac_fail")  # poison
-        insert_event(self.lan, eid(3), first_seen_ms=3000, with_packet_log=False)  # no provenance
+        insert_event(self.lan, eid(3), first_seen_ms=3000, with_packet_log=False)  # none
         cloud, cfg, fid, token = self.cloud()
         client = make_client(self.lan, cloud, fid, token)
         results = client.run_once()
@@ -159,6 +205,23 @@ class SelectionTests(_Base):
         evs = cloud.get(f"/api/v1/fields/{fid}/events", cookies=H.sess(sid)).json()
         self.assertEqual([e["event_id"] for e in evs["events"]], [eid(1)])
 
+    def test_mixed_provenance_ok_survives_later_bad_copy(self) -> None:
+        # §必修2: eid(1) verified `ok`, then a LATER bad-MAC copy of the same
+        # event arrives. The earlier success must NOT be revoked — the old
+        # `NOT EXISTS(non-ok)` filter would have dropped eid(1) forever and let
+        # the cursor skip past it. eid(2) is a newer clean event.
+        insert_event(self.lan, eid(1), first_seen_ms=1000)     # ok
+        add_sighting(self.lan, eid(1), "mac_fail", received_ms=1500)
+        insert_event(self.lan, eid(2), first_seen_ms=2000)     # ok
+        cloud, cfg, fid, token = self.cloud()
+        results = make_client(self.lan, cloud, fid, token).run_once()
+        self.assertEqual(sum(r.accepted for r in results), 2)  # BOTH sync
+        self.assertEqual(self.cursor(fid), 2)                  # first (rowid 1) not skipped
+        H.add_owner(cfg, "o", fid)
+        sid = H.login(cloud, "o")
+        evs = cloud.get(f"/api/v1/fields/{fid}/events", cookies=H.sess(sid)).json()
+        self.assertEqual({e["event_id"] for e in evs["events"]}, {eid(1), eid(2)})
+
     def test_batch_size_clamped_to_100(self) -> None:
         for i in range(150):
             insert_event(self.lan, eid(i), first_seen_ms=1000 + i)
@@ -167,6 +230,70 @@ class SelectionTests(_Base):
         self.assertEqual(client._batch_size, 100)          # §8.2 [1,100]
         res = client.sync_once()
         self.assertEqual(res.batch_size, 100)              # one request ≤ 100
+
+
+# ── §必修1: per-field source isolation ───────────────────────────────────────
+class FieldIsolationTests(_Base):
+    def _two_field_cloud(self):
+        cloud, cfg, fidA, tokA = self.cloud()                  # corpus field = A
+        fidB, _secretB = H.provision_field(cfg, name="Field B")
+        tokB = H.set_gateway_sync_token(cfg, fidB)
+        return cloud, cfg, fidA, tokA, fidB, tokB
+
+    def test_two_fields_each_client_uploads_only_its_own(self) -> None:
+        cloud, cfg, fidA, tokA, fidB, tokB = self._two_field_cloud()
+        insert_event(self.lan, eid(1), first_seen_ms=1000, field_id_hex=fidA)
+        insert_event(self.lan, eid(2), first_seen_ms=2000, field_id_hex=fidB)
+
+        rA = make_client(self.lan, cloud, fidA, tokA).run_once()
+        rB = make_client(self.lan, cloud, fidB, tokB).run_once()
+        self.assertEqual(sum(r.accepted for r in rA), 1)       # A uploads 1
+        self.assertEqual(sum(r.accepted for r in rB), 1)       # B uploads 1
+
+        # each cloud field holds ONLY its own event — no cross-field bleed.
+        H.add_owner(cfg, "o", fidA)
+        H.add_owner(cfg, "o", fidB)
+        sid = H.login(cloud, "o")
+        a = cloud.get(f"/api/v1/fields/{fidA}/events", cookies=H.sess(sid)).json()
+        b = cloud.get(f"/api/v1/fields/{fidB}/events", cookies=H.sess(sid)).json()
+        self.assertEqual([e["event_id"] for e in a["events"]], [eid(1)])
+        self.assertEqual([e["event_id"] for e in b["events"]], [eid(2)])
+
+    def test_legacy_null_row_multi_field_is_not_uploaded(self) -> None:
+        cloud, cfg, fidA, tokA, fidB, _tokB = self._two_field_cloud()
+        insert_event(self.lan, eid(1), first_seen_ms=1000, field_id_hex=None)
+        # multi-field gateway → backfill refuses to guess; row stays NULL.
+        self.assertEqual(
+            cloudsync.backfill_legacy_field_scope(self.lan, [fidA, fidB]), 0)
+        self.assertIsNone(self.lan.execute(
+            "SELECT field_id_hex FROM events WHERE event_id = ?",
+            (eid(1),)).fetchone()["field_id_hex"])
+        # the configured client for A never mis-delivers the unattributable row.
+        rA = make_client(self.lan, cloud, fidA, tokA).run_once()
+        self.assertEqual(sum(r.accepted for r in rA), 0)
+        self.assertEqual(rA[-1].outcome, "idle")
+
+    def test_single_field_legacy_backfill_then_syncs(self) -> None:
+        cloud, cfg, fid, token = self.cloud()                  # exactly one field
+        insert_event(self.lan, eid(1), first_seen_ms=1000, field_id_hex=None)
+        # before backfill the legacy NULL row is not selectable.
+        self.assertEqual(
+            make_client(self.lan, cloud, fid, token).sync_once().outcome, "idle")
+        # one hosted field ⇒ the assignment is unambiguous (not a guess).
+        self.assertEqual(
+            cloudsync.backfill_legacy_field_scope(self.lan, [fid]), 1)
+        res = make_client(self.lan, cloud, fid, token).sync_once()
+        self.assertEqual((res.accepted, res.outcome), (1, "ok"))
+
+    def test_backfill_skips_poison_null_row(self) -> None:
+        # a NULL row with NO ok provenance must NOT be laundered into scope.
+        insert_event(self.lan, eid(1), first_seen_ms=1000, field_id_hex=None,
+                     status="mac_fail")
+        self.assertEqual(
+            cloudsync.backfill_legacy_field_scope(self.lan, [SCOPE_FID]), 0)
+        self.assertIsNone(self.lan.execute(
+            "SELECT field_id_hex FROM events WHERE event_id = ?",
+            (eid(1),)).fetchone()["field_id_hex"])
 
 
 # ── 10, 11, 15: cursor persistence / resume / same-timestamp / advance ───────
@@ -229,7 +356,7 @@ class BackoffTests(_Base):
 
     def test_transport_error_no_advance_and_backoff(self) -> None:
         self._one_ok_event()
-        client = make_client(self.lan, _RaisingTransport(), "ab" * 16, "t")
+        client = make_client(self.lan, _RaisingTransport(), SCOPE_FID, "t")
         res = client.sync_once()
         self.assertEqual(res.outcome, "transport_error")
         self.assertEqual(res.cursor_after, 0)              # not advanced
@@ -238,10 +365,10 @@ class BackoffTests(_Base):
     def test_429_and_5xx_no_advance_and_backoff(self) -> None:
         self._one_ok_event()
         for status, outcome in ((429, "http_rate_limited"), (500, "http_server_error")):
-            client = make_client(self.lan, _StatusTransport(status), "ab" * 16, "t")
+            client = make_client(self.lan, _StatusTransport(status), SCOPE_FID, "t")
             res = client.sync_once()
             self.assertEqual(res.outcome, outcome)
-            self.assertEqual(self.cursor("ab" * 16), 0)
+            self.assertEqual(self.cursor(SCOPE_FID), 0)
             self.assertGreater(res.backoff_s, 0)
 
     def test_401_backs_off_without_deathloop(self) -> None:
@@ -274,30 +401,10 @@ class BackoffTests(_Base):
         insert_event(self.lan, eid(2), first_seen_ms=2000)
         # 200 but fewer results than events sent → cannot trust mapping.
         transport = _StatusTransport(200, {"results": [{"status": "accepted"}]})
-        client = make_client(self.lan, transport, "ab" * 16, "t")
+        client = make_client(self.lan, transport, SCOPE_FID, "t")
         res = client.sync_once()
         self.assertEqual(res.outcome, "malformed_response")
         self.assertEqual(res.cursor_after, 0)
-
-    def test_unknown_status_no_advance(self) -> None:
-        insert_event(self.lan, eid(1), first_seen_ms=1000)
-        transport = _StatusTransport(200, {"results": [{"status": "weird"}]})
-        client = make_client(self.lan, transport, "ab" * 16, "t")
-        res = client.sync_once()
-        self.assertEqual((res.outcome, res.cursor_after), ("partial", 0))
-
-    def test_partial_advances_only_confirmed_prefix(self) -> None:
-        insert_event(self.lan, eid(1), first_seen_ms=1000)
-        insert_event(self.lan, eid(2), first_seen_ms=2000)
-        insert_event(self.lan, eid(3), first_seen_ms=3000)
-        # accepted, accepted, <unknown> → advance over the first two only.
-        transport = _StatusTransport(200, {"results": [
-            {"status": "accepted"}, {"status": "accepted"}, {"status": "huh"}]})
-        client = make_client(self.lan, transport, "ab" * 16, "t")
-        res = client.sync_once()
-        self.assertEqual((res.outcome, res.advanced), ("partial", 2))
-        self.assertEqual(self.cursor("ab" * 16), 2)        # rowid of the 2nd event
-        self.assertGreater(res.backoff_s, 0)
 
     def test_field_not_active_recovers_after_activation(self) -> None:
         insert_event(self.lan, eid(1), first_seen_ms=1000)
@@ -313,6 +420,76 @@ class BackoffTests(_Base):
         res2 = client.sync_once()
         self.assertEqual((res2.accepted, res2.outcome), (1, "ok"))
         self.assertEqual(self.cursor(fid), 1)
+
+
+# ── §必修3: response trust gate — any anomaly/reject retains the cursor ───────
+class ResponseTrustTests(_Base):
+    def test_unknown_status_is_anomaly_no_advance(self) -> None:
+        insert_event(self.lan, eid(1), first_seen_ms=1000)
+        transport = _StatusTransport(200, {"results": [{"status": "weird"}]})
+        client = make_client(self.lan, transport, SCOPE_FID, "t")
+        res = client.sync_once()
+        self.assertEqual((res.outcome, res.cursor_after), ("malformed_response", 0))
+
+    def test_unknown_in_batch_never_advances_cursor(self) -> None:
+        # (was test_partial_advances_only_confirmed_prefix; §必修3 removed the
+        # confirmed-prefix advance — an untrustworthy batch advances NOTHING.)
+        insert_event(self.lan, eid(1), first_seen_ms=1000)
+        insert_event(self.lan, eid(2), first_seen_ms=2000)
+        insert_event(self.lan, eid(3), first_seen_ms=3000)
+        # accepted, accepted, <unknown status> → whole batch anomaly, no advance.
+        transport = _EchoTransport(
+            lambda i, oid: {"status": "accepted", "event_id": oid} if i < 2
+            else {"status": "huh"})
+        client = make_client(self.lan, transport, SCOPE_FID, "t")
+        res = client.sync_once()
+        self.assertEqual(res.outcome, "malformed_response")
+        self.assertEqual(res.cursor_before, res.cursor_after)   # 0 == 0
+        self.assertEqual((res.advanced, self.cursor(SCOPE_FID)), (0, 0))
+        self.assertGreater(res.backoff_s, 0)
+
+    def test_wrong_event_id_is_anomaly_no_advance(self) -> None:
+        insert_event(self.lan, eid(1), first_seen_ms=1000)
+        # accepted, but the echoed event_id is NOT the one we sent → untrusted.
+        transport = _EchoTransport(
+            lambda i, oid: {"status": "accepted", "event_id": eid(999)})
+        client = make_client(self.lan, transport, SCOPE_FID, "t")
+        res = client.sync_once()
+        self.assertEqual((res.outcome, res.cursor_after), ("malformed_response", 0))
+        self.assertGreater(res.backoff_s, 0)
+
+    def test_missing_event_id_is_anomaly_no_advance(self) -> None:
+        insert_event(self.lan, eid(1), first_seen_ms=1000)
+        transport = _EchoTransport(lambda i, oid: {"status": "accepted"})
+        client = make_client(self.lan, transport, SCOPE_FID, "t")
+        res = client.sync_once()
+        self.assertEqual((res.outcome, res.cursor_after), ("malformed_response", 0))
+
+    def test_extra_results_is_anomaly_no_advance(self) -> None:
+        insert_event(self.lan, eid(1), first_seen_ms=1000)
+        # 200 with MORE results than events sent → count mismatch.
+        transport = _EchoTransport(
+            lambda i, oid: {"status": "accepted", "event_id": oid or eid(0)},
+            count=2)
+        client = make_client(self.lan, transport, SCOPE_FID, "t")
+        res = client.sync_once()
+        self.assertEqual((res.outcome, res.cursor_after), ("malformed_response", 0))
+
+    def test_accepted_then_rejected_advances_nothing(self) -> None:
+        # a valid response where item 0 is accepted but item 1 is rejected: the
+        # accepted item MUST NOT advance the cursor past it (§必修3 — any reject
+        # blocks the whole batch; the accepted item resends as `duplicate`).
+        insert_event(self.lan, eid(1), first_seen_ms=1000)
+        insert_event(self.lan, eid(2), first_seen_ms=2000)
+        transport = _EchoTransport(
+            lambda i, oid: {"status": "accepted", "event_id": oid} if i == 0
+            else {"status": "rejected", "reason": "field-not-active"})
+        client = make_client(self.lan, transport, SCOPE_FID, "t")
+        res = client.sync_once()
+        self.assertEqual(res.outcome, "partial")
+        self.assertEqual((res.accepted, res.rejected), (1, 1))
+        self.assertEqual((res.advanced, self.cursor(SCOPE_FID)), (0, 0))
+        self.assertGreater(res.backoff_s, 0)
 
 
 # ── 16: structured metrics log (batch_size + latency_ms; never the token) ────

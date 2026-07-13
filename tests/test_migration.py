@@ -66,9 +66,10 @@ CREATE TABLE packet_logs (
 _NEW_COLUMNS = {"anon8", "safety_state", "lat_1e7", "lng_1e7", "acc_m"}
 
 
-def _pre_b4_conn() -> sqlite3.Connection:
+def _pre_b4_conn(tc: unittest.TestCase) -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
+    tc.addCleanup(conn.close)   # close the in-memory conn (no ResourceWarning)
     conn.executescript(_PRE_B4_SCHEMA)
     conn.execute(
         "INSERT INTO events (event_id, event_type, priority, first_seen_at, "
@@ -81,7 +82,7 @@ def _pre_b4_conn() -> sqlite3.Connection:
 
 class MigrationTests(unittest.TestCase):
     def test_old_events_table_gains_new_columns_preserving_rows(self) -> None:
-        conn = _pre_b4_conn()
+        conn = _pre_b4_conn(self)
         self.assertFalse(_NEW_COLUMNS & _table_columns(conn, "events"))
 
         applied = migrate(conn)
@@ -94,7 +95,7 @@ class MigrationTests(unittest.TestCase):
         self.assertIsNone(row["anon8"])                 # new column NULL
 
     def test_packet_logs_rebuilt_to_real_frame_shape(self) -> None:
-        conn = _pre_b4_conn()
+        conn = _pre_b4_conn(self)
         self.assertIn("raw_json", _table_columns(conn, "packet_logs"))
         migrate(conn)
         cols = _table_columns(conn, "packet_logs")
@@ -102,12 +103,12 @@ class MigrationTests(unittest.TestCase):
         self.assertNotIn("raw_json", cols)
 
     def test_migrate_is_idempotent(self) -> None:
-        conn = _pre_b4_conn()
+        conn = _pre_b4_conn(self)
         migrate(conn)
         self.assertEqual(migrate(conn), [])  # second pass is a no-op
 
     def test_ingest_works_after_migration(self) -> None:
-        conn = _pre_b4_conn()
+        conn = _pre_b4_conn(self)
         init_db(conn)  # creates missing pieces + migrate
         frame = _corpus.frame_by_name("presence_flags00_ttl1")["frame_hex"]
         r = ingest_frame(conn, _corpus.test_fields_by_tag(),

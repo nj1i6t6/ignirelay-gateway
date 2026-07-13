@@ -37,6 +37,9 @@ class IngestVerificationTests(unittest.TestCase):
         self.conn = _conn()
         self.fields = _corpus.test_fields_by_tag()
 
+    def tearDown(self) -> None:
+        self.conn.close()   # in-memory conn: close so no ResourceWarning leaks
+
     # -- accepted EVENT -> canonical with decoded columns ----------------------
     def test_verified_sos_stored_with_decoded_columns(self) -> None:
         v = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")
@@ -58,6 +61,18 @@ class IngestVerificationTests(unittest.TestCase):
         self.assertEqual(row["lat_1e7"], expect["lat_e7"])
         self.assertEqual(row["lng_1e7"], expect["lng_e7"])
         self.assertEqual(row["acc_m"], expect["acc_m"])
+
+    def test_verified_event_scoped_to_public_field_id(self) -> None:
+        # E5-follow-up §必修1: a verified canonical row records the public
+        # field_id_hex of the hosting field it provably belongs to (additive
+        # scope metadata; the verdict/columns above are unchanged). The value is
+        # exactly derive_field_id(secret) — the same id the cloud form uses.
+        from ignirelay_gateway import keys
+        v = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")
+        ingest_frame(self.conn, self.fields, _rec(v["frame_hex"]))
+        row = self.conn.execute("SELECT field_id_hex FROM events").fetchone()
+        self.assertEqual(row["field_id_hex"],
+                         keys.derive_field_id(_corpus.test_field_secret()).hex())
 
     def test_presence_stored_with_anon8_only(self) -> None:
         v = _corpus.frame_by_name("presence_flags00_ttl1")

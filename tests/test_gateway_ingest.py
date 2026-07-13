@@ -124,6 +124,81 @@ class IngestVerificationTests(unittest.TestCase):
             A.field_id.hex())
         self.assertTrue(any("b4_scope_collision" in line for line in cm.output))
 
+    def test_cross_field_duplicate_never_repairs_null_scope(self) -> None:
+        # §必修1 (E5-follow-up-3): a frame re-using a canonical event_id under a
+        # DIFFERENT field key verifies fine for THAT key, but the stored canonical
+        # payload still belongs to the ORIGINAL field. Repairing a legacy NULL
+        # scope from this frame's matched field would launder field A's SOS into
+        # field B's cloud scope. The event's OWN prior `ok` provenance (tag A)
+        # disagrees with the incoming matched field (B) → scope stays NULL, the
+        # canonical payload is untouched, skip logged with matched-tag-mismatch.
+        A = _corpus.test_field()
+        v = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")
+        ingest_frame(self.conn, {A.field_tag: A}, _rec(v["frame_hex"]))   # store A
+        self.conn.execute("UPDATE events SET field_id_hex = NULL")        # legacy
+        self.conn.commit()
+        before = self.conn.execute("SELECT payload_json FROM events").fetchone()[0]
+
+        secretB = secrets.token_bytes(32)
+        B = wire.LoraField.from_secret(secretB)                           # now-hosted
+        b_frame = _reseal_for(secretB, v["frame_hex"])                    # same event_id
+        with self.assertLogs("ignirelay.gateway.db", level="WARNING") as cm:
+            r = ingest_frame(self.conn, {B.field_tag: B}, _rec(b_frame))
+        self.assertEqual(r.action, "dedupe")
+        row = self.conn.execute(
+            "SELECT field_id_hex, payload_json FROM events").fetchone()
+        self.assertIsNone(row["field_id_hex"])                           # NOT laundered
+        self.assertEqual(row["payload_json"], before)                   # payload intact
+        self.assertTrue(any("b4_scope_repair_skip" in ln
+                            and "matched-tag-mismatch" in ln for ln in cm.output))
+
+    def test_duplicate_wont_repair_scope_from_unparseable_history(self) -> None:
+        # §必修1: if the canonical event's stored `ok` provenance is unreadable
+        # (blank/garbled raw frame), its true field cannot be proven — a verified
+        # duplicate must NOT repair the NULL scope by trusting this frame.
+        A = _corpus.test_field()
+        v = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")
+        ingest_frame(self.conn, {A.field_tag: A}, _rec(v["frame_hex"]))   # store A
+        self.conn.execute("UPDATE events SET field_id_hex = NULL")
+        self.conn.execute("UPDATE packet_logs SET raw_frame_hex = '' "
+                          "WHERE security_check_status = 'ok'")           # corrupt
+        self.conn.commit()
+        with self.assertLogs("ignirelay.gateway.db", level="WARNING") as cm:
+            r = ingest_frame(self.conn, {A.field_tag: A},
+                             _rec(v["frame_hex"], hop="NodeC"))
+        self.assertEqual(r.action, "dedupe")
+        self.assertIsNone(
+            self.conn.execute("SELECT field_id_hex FROM events").fetchone()[0])
+        self.assertTrue(any("b4_scope_repair_skip" in ln
+                            and "unparseable-frame" in ln for ln in cm.output))
+
+    def test_duplicate_wont_repair_scope_from_conflicting_history(self) -> None:
+        # §必修1: if the canonical event carries `ok` provenance for TWO different
+        # field_tags, its field is ambiguous — a verified duplicate leaves NULL.
+        A = _corpus.test_field()
+        v = _corpus.frame_by_name("sos_trapped_fix_flags00_ttl1")
+        ingest_frame(self.conn, {A.field_tag: A}, _rec(v["frame_hex"]))   # ok tag A
+        secretB = secrets.token_bytes(32)
+        b_frame = _reseal_for(secretB, v["frame_hex"])                    # same id, tag B
+        event_id = self.conn.execute("SELECT event_id FROM events").fetchone()[0]
+        self.conn.execute(                       # fabricate a 2nd ok sighting (tag B)
+            "INSERT INTO packet_logs (event_id, packet_seq, received_at, src, dst, "
+            "last_hop_node_id, priority, ttl, security_check_status, "
+            "security_check_reason, raw_frame_hex, action, reason) "
+            "VALUES (?,0,?,?,?,?,?,0,'ok','accepted',?,'dedupe','event-id-seen')",
+            (event_id, "2026-07-13T00:00:00+00:00", "NodeB", "Gateway", "NodeB",
+             "SOS_RED", b_frame))
+        self.conn.execute("UPDATE events SET field_id_hex = NULL")
+        self.conn.commit()
+        with self.assertLogs("ignirelay.gateway.db", level="WARNING") as cm:
+            r = ingest_frame(self.conn, {A.field_tag: A},
+                             _rec(v["frame_hex"], hop="NodeC"))
+        self.assertEqual(r.action, "dedupe")
+        self.assertIsNone(
+            self.conn.execute("SELECT field_id_hex FROM events").fetchone()[0])
+        self.assertTrue(any("b4_scope_repair_skip" in ln
+                            and "historical-tag-conflict" in ln for ln in cm.output))
+
     def test_presence_stored_with_anon8_only(self) -> None:
         v = _corpus.frame_by_name("presence_flags00_ttl1")
         r = ingest_frame(self.conn, self.fields, _rec(v["frame_hex"]))

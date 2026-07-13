@@ -364,6 +364,24 @@ class FieldIsolationTests(_Base):
             cloudsync.backfill_legacy_field_scope(self.lan, {A.field_tag: A}), 0)
         self.assertIsNone(self._scope(eid(1)))
 
+    # the -3 fix, end to end: a cross-field verified duplicate (B re-using A's
+    # event_id while the row is legacy-NULL) must never fill the scope with B, so
+    # A's canonical SOS can never become eligible for B's cloud upload.
+    def test_cross_field_dedupe_repair_never_makes_event_eligible(self) -> None:
+        A = _corpus.test_field()
+        self._ingest_legacy((frame_for(_corpus.test_field_secret()),
+                             {A.field_tag: A}))                 # A's SOS, then NULL
+        cid = _corpus_event_id()
+        secretB = secrets.token_bytes(32)
+        B = wire.LoraField.from_secret(secretB)                # gateway now hosts B
+        b_frame = frame_for(secretB, event_id=bytes.fromhex(cid))   # reuse A's id
+        r = db.ingest_frame(self.lan, {B.field_tag: B},
+                            {"frame_hex": b_frame, "last_hop_node_id": "NodeB"})
+        self.assertEqual(r.action, "dedupe")
+        self.assertIsNone(self._scope(cid))                    # NOT repaired to B
+        self.assertEqual(                                      # never selectable for B
+            cloudsync.eligible_events(self.lan, B.field_id.hex(), 0, 100), [])
+
 
 # ── 10, 11, 15: cursor persistence / resume / same-timestamp / advance ───────
 class CursorTests(_Base):

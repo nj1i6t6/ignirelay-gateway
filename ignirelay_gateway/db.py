@@ -237,6 +237,48 @@ def _verify(frame: bytes, fields: dict[bytes, LoraField],
     return res.reason, None, None
 
 
+def _frame_field_tag(frame_hex: str) -> Optional[bytes]:
+    """LORA header field_tag (bytes 2..5) from a stored raw frame hex, or None if
+    the hex is malformed or too short. Never raises — used to read historical
+    provenance out of packet_logs where a row could have been corrupted."""
+    try:
+        frame = bytes.fromhex(frame_hex or "")
+    except ValueError:
+        return None
+    return frame[2:6] if len(frame) >= 6 else None
+
+
+def _canonical_ok_field_tag(conn: sqlite3.Connection, event_id: str
+                            ) -> tuple[Optional[bytes], Optional[str]]:
+    """The field_tag that the canonical event's OWN history proves it belongs to.
+
+    Reads every prior `security_check_status='ok'` `raw_frame_hex` for `event_id`
+    and returns `(tag, None)` only when at least one exists, all parse, and all
+    carry the SAME field_tag. Otherwise `(None, reason)` where reason is one of
+    `no-ok-provenance` / `unparseable-frame` / `historical-tag-conflict`.
+
+    Called BEFORE this frame's own packet_log is written, so it reflects the
+    event's provenance to date — not the incoming duplicate. This is what stops a
+    frame that merely re-uses an event_id under a different field key from
+    laundering another field's canonical payload into its scope (§必修1)."""
+    rows = conn.execute(
+        "SELECT raw_frame_hex FROM packet_logs "
+        "WHERE event_id = ? AND security_check_status = 'ok'",
+        (event_id,),
+    ).fetchall()
+    if not rows:
+        return None, "no-ok-provenance"
+    tags: set[bytes] = set()
+    for r in rows:
+        tag = _frame_field_tag(r["raw_frame_hex"])
+        if tag is None:
+            return None, "unparseable-frame"
+        tags.add(tag)
+    if len(tags) != 1:
+        return None, "historical-tag-conflict"
+    return next(iter(tags)), None
+
+
 def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
                  record: dict[str, Any]) -> IngestResult:
     seen_at = now_iso()
@@ -287,18 +329,30 @@ def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
             "WHERE event_id = ?",
             (seen_at, last_hop, event_id),
         )
-        # E5-follow-up-2 §必修2: a real verified duplicate lets us fill the scope
-        # of a legacy row that predates the B4 field_id_hex write — but ONLY from
-        # THIS frame's matched field, ONLY while the scope is still NULL, and
-        # NEVER overwriting an existing scope. A same-event_id frame verifying for
-        # a DIFFERENT field is a scope collision: keep the first canonical scope
-        # and log it (a canonical event is never silently moved between fields).
+        # A real verified duplicate lets us fill the scope of a legacy row that
+        # predates the B4 field_id_hex write — but the incoming frame's matched
+        # field is NOT sufficient evidence of the CANONICAL event's field. A frame
+        # that re-uses an event_id under a different field key verifies fine for
+        # THAT key, yet the stored canonical payload still belongs to the original
+        # field; trusting `matched_fid` here would launder one field's SOS into
+        # another field's cloud scope (§必修1, E5-follow-up-3). So repair NULL only
+        # when the event's OWN prior `ok` provenance proves the same field_tag as
+        # this frame's matched field; any mismatch/ambiguity leaves it NULL + logs.
+        # A collision against an existing non-NULL scope keeps the first canonical
+        # scope and logs it — a canonical event is never silently re-fielded.
         if matched_fid is not None:
             existing_scope = exists["field_id_hex"]
             if existing_scope is None:
-                conn.execute(
-                    "UPDATE events SET field_id_hex = ? WHERE event_id = ? "
-                    "AND field_id_hex IS NULL", (matched_fid, event_id))
+                hist_tag, skip_reason = _canonical_ok_field_tag(conn, event_id)
+                if skip_reason is None and hist_tag == matched.field_tag:
+                    conn.execute(
+                        "UPDATE events SET field_id_hex = ? WHERE event_id = ? "
+                        "AND field_id_hex IS NULL", (matched_fid, event_id))
+                else:
+                    _LOG.warning(json.dumps({
+                        "action": "b4_scope_repair_skip", "event_id": event_id,
+                        "reason": skip_reason or "matched-tag-mismatch",
+                        "matched_field_id_hex": matched_fid}, sort_keys=True))
             elif existing_scope != matched_fid:
                 _LOG.warning(json.dumps({
                     "action": "b4_scope_collision", "event_id": event_id,

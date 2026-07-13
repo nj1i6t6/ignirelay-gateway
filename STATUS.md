@@ -827,3 +827,49 @@ E1 contract sign-off: 2026-07-09
 - **正式階段狀態**：E1 DONE、E3 DONE、E4 PASS、**E5 sign-off DONE**（本 entry）；E2＝VPS USER-GATE pending。下一步＝Owner 授權開 **E6 雲端場域主後台**（新分支 `e6-cloud-owner-console`，從本 tip 建立，不 merge/push）。
 - **deviation / BLOCKED: none。**
 - commit: `docs: E5 sign-off — accept gateway cloud sync @ 90c9cfa`
+
+---
+
+## [2026-07-13] E6 — 雲端場域主後台 READY-FOR-REVIEW — 執行者：Claude（施工 AI，Owner 授權開 E6）
+
+- repo\commit: ignirelay-gateway `ed5a278`（`[E6] cloud owner and staff console`）＋本 STATUS commit。**新分支 `e6-cloud-owner-console`（從 E5 sign-off tip `2934d66` 建立）；未 merge、未 push；App 的 `e4-app-cloud-integration`、`d0-hw-retarget` 未碰。不宣稱 E6 sign-off／Stage E DONE；不開 E7/EC。嚴守 frozen `cloud_api_v1.md`(rev cloud-api-v1-1)／`API_V1.md`／`wire.py`／`tokens.css`／任何 wire contract。**
+- 前置：E3 DONE（雲端多場域伺服器，`/api/v1/*` 已具 login/session/read-twins/roster/staff-token/app-bundle）；E5 sign-off DONE。E6＝在**同一份 `webapp/`** 依 server capabilities 擴充雲端 owner/staff 後台，並補齊 console 所需的 E6-new 伺服器面（E-CARE 設定落地 + 伺服器端 QR SVG）。**單源原則：不 fork 第二份 webapp、不 fork 第二份 server。**
+
+### 一、伺服器（additive；frozen 契約零改）
+- `config.py`：additive `public_base_url`（該雲端伺服器自身 public https base，僅供產生 member/staff join QR 的 seg3；**非 secret**；與 E5 `cloud_base_url`〔上行目標〕語意不同）。空值＝QR 端點回 `409 no_public_base_url`（誠實：operator 未設定）。
+- `cloudstore.py`：`fields` 表 additive `ecare_base_url`／`ecare_api_key` 兩欄（ALTER 遷移，pre-E6 DB 自動補欄）；`set_ecare`/`set_field_name` setter；`ecare_view()`＝§9 field 物件的 masked ecare block（`mask_api_key`＝`…`＋末 4 碼，未設定＝None）。**全 additive；C1 讀 shape 不變、既有 `test_read_twins_shapes`（斷言 unset 時 `api_key_masked` 為 None）續綠。**
+- `cloud.py`：
+  - `GET /api/v1/fields/{fid}`＋`PATCH`：回真 `ecare`（masked）；PATCH additive 接受 `name`(1..80)／`ecare_base_url`(https 或 null)／`ecare_api_key`(≤256 或 null)。回傳統一為 §9.1 field 物件（含 masking）＝additive 擴充（既有斷言 `["status"]` 續綠）。
+  - **新** `GET /api/v1/fields/{fid}/member-qr.svg`（session、**owner-only**、`Cache-Control: no-store`）＝伺服器端產生成員邀請 QR SVG。**邀請碼（field secret）只在 QR bitmap 內**，不進 response header／body 明碼／log／URL／localStorage。
+  - `POST …/staff-token/rotate`：response additive 加 `staff_qr_svg`（§13.2 additive key；**只在輪換當下產生**，因 plaintext 僅此刻存在；未設 `public_base_url` 則省略此 key、輪換仍成功回 plaintext token）。
+- `fieldqr.py`（新）：單一 IGNI1 payload builder（`member_qr_payload`/`staff_qr_payload`）— 與 `cli.py field-add` **byte-identical**（cli 已重構為呼叫此 builder）；`render_qr_svg` 以 **segno** 產生 SVG（黑白高對比，掃描/列印可靠；QR 係影像 artifact、非 webapp 色彩 token 範圍）。
+- `cli.py`：`field-add` QR payload 改呼叫 `fieldqr`（輸出不變，`test_cloud_cli` 續綠）。
+- `deploy/cloud_config.json.example`：additive 記 `public_base_url`（redacted 空值＋說明）。
+
+### 二、前端（延伸 DL 範本；顏色只用 `var(--ig-*)`；LAN 零退化）
+- **capability 偵測**：boot 時經 `apiGet` 探 `/api/v1/health`（走**唯一** `await fetch(` 站點，`test_webapp` 斷言 count==1 續綠）；`version` 開頭 `cloud` ⇒ cloud 模式，否則 LAN。
+- **mode-aware `apiGet`**：cloud＝session cookie（`credentials:include`，**password/session/token 不入 localStorage**）、401→cloud 登入；LAN＝Bearer admin token（行為完全不變）。`apiBase()` 統一 read 端點前綴。
+- **owner/staff session 登入 overlay**（帳號/密碼；密碼用後即清、不留存）＋登出。
+- **場域切換器**（appbar `<select>`，來源 `/api/v1/auth/session` 的 fields）；切換 `clearAllPanels()`＝**無跨場域殘留**；每 read/mutation 綁目前 fid。
+- **管理頁（owner 全權）**：場域資訊/更名、生命週期合法轉換、可見性政策（SOS 永不遮蔽文案）、名冊 roster（anon8/role/別名備註 owner 可編、staff 唯讀）、staff token 輪換＋staff QR、成員 QR 海報（fetch SVG 經 apiGet inline、關閉即從 DOM 移除）、E-CARE 設定（masked 回讀）。**staff：dashboard＋roster 唯讀＋export＋SOS ack；管理鈕/區塊隱藏，且 API 層 403。member：無 console（無帳號可登入；member_token 打 console 端點一律 401）。**
+- **地圖頁**：E7 掛載點＋正常 empty state（不做 calibration/georeferencing）。
+
+### 三、驗證（G1 證據，2026-07-13，本 repo）
+- **角色矩陣＋QR＋隔離 自動測試**：新 `tests/test_cloud_console.py` **17 案**全綠（member 無 console 4 端點 401／staff 讀可管理 403／staff 可 ack／owner 全權／archived owner-only staff 403／events+roster per-field 隔離／SOS 不受 `peer_visibility` 遮蔽〔owner+staff 皆見〕／roster note 只在 console 不進 app-bundle／staff token 輪換後舊 token join→403 staff_token_invalid／E-CARE key masked 回讀＋full key 不進 body 也不進 log／member-qr owner-only＋no-store＋409 無 base／member-qr SVG byte-identical 期望＋**b64 secret 不以明文出現在 SVG**＋**獨立 decoder(zbar) 從伺服器真 SVG 解回精確 IGNI1 payload**〔解析出正確 secret/name/base〕／staff_qr_svg additive＋zbar 解回含正確 token／無 base 時 staff_qr_svg 省略）＋webapp shell 2 案（cloud 標記齊備、LAN 標記未失、單 fetch 站點）。
+- `python -m unittest discover -s tests` → **Ran 238 tests, OK (skipped=1)、exit 0**（E5 的 221 → **+17**）。skipped=1＝LAN live-pipeline bsim（Windows 無，與 E6 無關）。
+- `python -X tracemalloc=25 -W always::ResourceWarning -m unittest discover -s tests` → **238 OK、`ResourceWarning` 0 條**。
+- **DESIGN_LANGUAGE §6 enforcement gates（逐字，全空）**：`linear/radial-gradient`＝空；`googleapis|cdn.|unpkg|jsdelivr|fontawesome`＝空；`https?://`（html/css/js，去註解）＝空；`index.html`+`app.js` hex/rgb＝空、`app.css` 非 `var(--ig-*)` 色值＝空；emoji 掃描＝空。`grep -rn "data-sample" webapp/`＝0（僅 DESIGN_README.md 描述 gate 本身）。`TODO_CONTRACT|PLACEHOLDER|TBD`（webapp+fieldqr）＝0。
+- **UI smoke（in-app Chromium＋真 uvicorn:8098＋種子 DB，兩場域＋owner/staff＋joined members＋真簽章 SOS）**：cloud 模式偵測正確（cloud 登入/切換器/user 顯示、LAN token overlay 隱藏、LAN 場域 chip 隱藏）；owner 登入→dashboard→切換場域（板橋 0 事件 ↔ 台北 2 事件，**無殘留**）→管理頁（場域資訊/生命週期「結束場域」/政策/名冊 2 員/邀請 QR/E-CARE）→**成員 QR 海報 overlay 顯示可掃 QR**→地圖 empty state；console **無 JS error**；`localStorage` **空**、`document.cookie` **空**（session cookie HttpOnly 不可見）；LAN 場域 chip 隱藏。
+- **零外網請求**：network 面板全部請求皆 `localhost:8098` 同源（3 秒輪詢 `/api/v1/fields/{fid}/…`），**無任何外部 host**。
+- **視覺/版面（無水平爆版）**：以 JS 量測 `scrollWidth>clientWidth`（比目視截圖更硬）逐 panel 檢查——**1440×900、1024×768、390×844 三視窗全部 7 個 panel 皆 0 水平溢出**（390 初版 appbar 不 wrap 致 597px 溢出，已加 `@media(max-width:640px)` 讓 appbar 換行＋KPI 4→2 欄＋寬表在卡片內 `overflow-x:auto`，修後 390 全 panel sw==390）。截圖：owner dashboard／管理頁（場域資訊+政策、名冊+QR+E-CARE）／成員 QR 海報／地圖 empty state 已於 1280 視窗採到；本 session 後段 in-app 瀏覽器**截圖服務逾時**（navigate/click/JS/console 皆正常，僅 screenshot 卡住＝pane 基建問題非本 app），故 1024/390 版面以 JS overflow 量測為證。
+- frozen/scope 檢查: `git diff main -- docs/specs/cloud_api_v1.md docs/API_V1.md ignirelay_gateway/wire.py webapp/tokens.css` **空**；本輪變更僅 gateway repo **11 檔**（`config.py`／`cloudstore.py`／`cloud.py`／`cli.py`／新 `fieldqr.py`／`requirements.txt`／`deploy/cloud_config.json.example`／`webapp/{index.html,app.css,app.js}`／新 `tests/test_cloud_console.py`）。App `e4-app-cloud-integration` clean（未碰）；`d0-hw-retarget`／lab／field-node 未碰。tracked source 無 hardcoded secret/token。
+
+### 四、deviation（明列，交 Codex 覆審）
+1. **附錄 F 依賴新增（G13）**：`segno==1.6.6`（runtime，純 Python 零依賴 QR SVG）＋`pyzbar==0.1.9`（**TEST-ONLY** 獨立 decoder，Windows wheel 內含 zbar；無 zbar 後端時 QR 解碼斷言自動 skip、可攜的 byte-identity 斷言仍跑）。**附錄 F 尚未列 Python QR 庫**；此為 E6 任務規格明授（「使用成熟 QR library、不可手刻 QR algorithm」）之新增，**旗標請 Owner 追認 附錄 F 條目**。未動 master plan（G11）。
+2. **member-qr 與 §12.4 的張力（已依 E6 指令解消、旗標覆審）**：§12.4 稱 `field_join_secret` 無 readback 端點。E6 任務要求「member/staff QR 海報列印視圖＋伺服器端產可掃 SVG」，而 QR 本質即承載 join secret（成員掃碼加入的產品核心通道，類同 §10.4 app-bundle ecare_api_key 的明示例外）。落地方式：member-qr owner-only session＋`no-store`，**secret 僅在 QR bitmap**、絕不以明碼進 header/body/log/URL/localStorage/DOM 文字（測試 `test_member_qr_encodes_exact_payload_and_hides_secret` 斷言 SVG 內無 b64 secret 明文）。**未修改 frozen `cloud_api_v1.md`。**
+3. **E-CARE 範圍**：E6 落地「設定的儲存＋console CRUD＋masked 回讀」（§9.1/§12.4）。app-bundle 對 member **交付 ecare 全值**（§10.4）之路徑屬 **EC-1** 消費端，**本輪 app-bundle 維持 E3 的 `null`（不變更、既有 app-bundle 測試不動）**，待 EC 系列接。
+4. **unknown-fid／member-qr 無 base 用 409**：QR 端點在 `public_base_url` 未設時回 `409 no_public_base_url`（console-support 端點的誠實錯誤碼，非 §12.1 凍結表項；不弱化任何既有語意）。
+- **安全紅線自檢**：owner/staff/member 由 API 層強制（非僅隱藏鈕）；未新增姓名/電話/email 等 PII；owner note 不進 wire/app-bundle（測試證）；E-CARE key readback 一律 masked、full 值不進 log；未記 secret/token/password/session；未改 `cloud_api_v1.md`/`API_V1.md`/任何 wire contract。
+- **deviation / BLOCKED: none（上列 4 點為交付範圍說明＋依賴追認旗標，非 blocker）。**
+- next: 回報 Codex 覆審 E6。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開，等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關；本輪以 loopback uvicorn+in-app 瀏覽器完成）。
+- commit：`docs: STATUS entry — E6 READY-FOR-REVIEW @ ed5a278`

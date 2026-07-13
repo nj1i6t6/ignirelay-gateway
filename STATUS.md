@@ -800,3 +800,30 @@ E1 contract sign-off: 2026-07-09
 - 只有 `security_check_status=='ok'` 可同步、v1 僅上行——兩鐵則本輪不變（scope repair 只在證據一致時發生、只碰帶 ok 佐證的列；未新增下行）。
 - **deviation / BLOCKED: none。**
 - next: 回報 Codex 最終覆審 E5-follow-up-3。通過才由 Owner/Codex 記 E5 sign-off；E6/E7/EC 未開，等 Owner/Codex 指令。E2 §10 VPS USER-GATE 仍待 Owner 真機回填（與本輪無關）。
+
+---
+
+## [2026-07-13] E5 sign-off — accept gateway cloud sync @ 90c9cfa — 執行者：Owner 授權 / Codex 最終覆審 PASS（STATUS-only）
+
+- **Codex 最終覆審 E5：PASS，Owner 授權正式簽核。本 entry 僅追加 STATUS，零 code/契約變更。**
+- 接受 functional commits（分支 `e5-gateway-cloud-sync`，未 merge／未 push）：
+  - `c8b64d0` — [E5] gateway to cloud verified-event sync（gateway-sync 端點 §8.2 + cloudsync client + 持久游標 + 只同步 ok）
+  - `c70517e` — [E5-follow-up] enforce field-scoped lossless cloud sync（per-field isolation + mixed-provenance 修正 + response trust gate + ResourceWarning 真因）
+  - `e0d49e1` — [E5-follow-up-2] make legacy field backfill evidence-based（backfill 依 packet evidence，禁「單一 field ⇒ 全歸」猜測 + dedupe COALESCE 補 NULL scope）
+  - `90c9cfa` — [E5-follow-up-3] prevent cross-field legacy scope laundering（dedupe scope repair 改依 canonical event 自身歷史 ok 證據，封閉跨場域外送 P1）
+- **Codex 獨立驗證（覆審採證）**：
+  - `python -m unittest discover -s tests` → **Ran 221 tests, OK (skipped=1)**（skipped=1＝LAN live-pipeline bsim，Windows 無 bsim，與 E5 無關）。
+  - tracemalloc ResourceWarning gate（`-X tracemalloc=25 -W always::ResourceWarning`）→ **221 OK、ResourceWarning 0**。
+  - **A→B 跨場域攻擊重現**：`action=dedupe`、`scope_after=None`、`payload_unchanged=True`、`eligible_for_B=0`、`reason=matched-tag-mismatch`——跨場域 scope laundering 已封閉。
+  - frozen `cloud_api_v1.md` / `API_V1.md` / `wire.py` / `webapp` diff **空**。
+  - 分支 `e5-gateway-cloud-sync` 乾淨。
+- **E5 sign-off 明列（接受的安全不變量）**：
+  - **僅同步本場域 B4 `security_check_status='ok'` records**（per-field scope 強制；NULL-scoped legacy 列在證據不足時絕不上送任意 field）。
+  - **evidence-based legacy field isolation**：legacy NULL scope 只在 canonical event 自身歷史 ok 佐證一致且與 matched field_tag 相符時才 backfill／repair，否則保持 NULL＋structured `b4_scope_repair_skip`/`cloud_sync_backfill_skip`；絕不猜場域。
+  - **response trust gate + persistent cursor**：整批可信（results 數量／型別／status／逐項 event_id 全對）才推進游標；任一 rejected/malformed/未知 → 游標零推進 + 有界指數退避；游標＝`events.rowid`，按 (cloud_base_url, field_id_hex) 持久隔離、程式重啟續傳、event_id 冪等。
+  - **v1 僅上行（upload-only）**：沒有 cloud→gateway／LoRa downlink（downlink 明確標 future，Stage D radio scheduling 另案）。
+  - **跨場域 scope laundering 已封閉**（E5-follow-up-3 P1 修正）。
+  - **未宣稱 Stage E DONE**：E5＝現場 gateway→雲端上行同步 sign-off；E6/E7/EC 尚未開；E2 §10 真 VPS USER-GATE 仍待 Owner 部署回填（與 E5 本地驗收無關）。
+- **正式階段狀態**：E1 DONE、E3 DONE、E4 PASS、**E5 sign-off DONE**（本 entry）；E2＝VPS USER-GATE pending。下一步＝Owner 授權開 **E6 雲端場域主後台**（新分支 `e6-cloud-owner-console`，從本 tip 建立，不 merge/push）。
+- **deviation / BLOCKED: none。**
+- commit: `docs: E5 sign-off — accept gateway cloud sync @ 90c9cfa`

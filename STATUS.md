@@ -778,3 +778,25 @@ E1 contract sign-off: 2026-07-09
 - 只有 `security_check_status=='ok'` 可同步、v1 僅上行——兩鐵則本輪不變（backfill 只碰帶 ok 佐證的列；未新增下行）。
 - **deviation / BLOCKED: none。**
 - next: 回報 Codex 最終覆審 E5-follow-up-2。通過才由 Owner/Codex 記 E5 sign-off；E6/E7/EC 未開，等 Owner/Codex 指令。E2 §10 VPS USER-GATE 仍待 Owner 真機回填（與本輪無關）。
+
+---
+
+## [2026-07-13] E5-follow-up-3 — prevent cross-field legacy scope laundering READY-FOR-REVIEW — 執行者：Claude（施工 AI，Codex 最終覆審 E5-follow-up-2 退修一項 P1）
+
+- repo\commit: ignirelay-gateway `90c9cfa`（`[E5-follow-up-3] prevent cross-field legacy scope laundering`）＋本 STATUS commit。**續留分支 `e5-gateway-cloud-sync`（接 follow-up-2 `e0d49e1`/`9515f4a`）；未 merge、未 push；App `e4-app-cloud-integration` 未碰。不重做 E5、不開 E6/E7/EC；不宣稱 E5 sign-off／Stage E DONE／Exit。嚴守 frozen `cloud_api_v1.md`(rev cloud-api-v1-1)/C1 `API_V1.md`/B4 wire 驗證與 reason 詞彙。**
+- 背景: Codex 最終覆審 E5-follow-up-2「backfill 修正正確（evidence-based）、response trust gate/測試/凍結面皆無新問題」，但以真實 wire/DB 路徑重現出 **1 個 P1 跨場域資料外送漏洞**，暫不放行。**follow-up-2 的 dedupe scope repair 只信『最新 duplicate 的 matched field』，未核對原 canonical event 的歷史封包證據。**
+- **重現（Codex 提供、本輪已本地覆核）**：①field A ingest 一筆 canonical SOS（scope=A）②模擬 legacy＝該列 `field_id_hex` 設回 NULL，歷史 `packet_logs` 仍存 A 的 `ok` `raw_frame_hex`（tag A）③gateway 現在只託管 field B④B 傳入**相同 event_id、B MAC 合法**的 frame⑤follow-up-2 的 dedupe 分支 `COALESCE(NULL, matched_fid=B)` 直接把 scope 補成 B⑥canonical payload 仍是舊 A 的 SOS，但 `eligible_events(...B...)` 隨即選中它、準備上傳 **B 雲端** ⇒ 跨場域資料外送。
+- **必修1 — 修正 legacy duplicate repair（改依 canonical event 自身歷史證據）**：
+  - `db.ingest_frame` dedupe 分支的 `existing_scope is None` 子路徑：在寫入本次 packet_log **之前**，以新 `_canonical_ok_field_tag(conn, event_id)` 查該 canonical event **所有歷史 `security_check_status='ok'` 的 `raw_frame_hex`**，逐筆安全解析 LORA header `field_tag`（bytes 2..5，`_frame_field_tag`，永不 raise）。
+  - **唯有全部成立才把 NULL 補成 `matched_fid`**：①至少一筆歷史 ok 佐證；②每筆 raw frame 皆合法 hex 且長度足取 field_tag；③所有歷史 field_tag 完全一致；④該歷史 field_tag **==** 本次 `matched.field_tag`。
+  - 任一不符：保持 `field_id_hex=NULL`、**不改 canonical payload**、structured `_LOG.warning` 記 `action=b4_scope_repair_skip` 且 reason 區分 **no-ok-provenance / unparseable-frame / historical-tag-conflict / matched-tag-mismatch**。
+  - **關鍵**：不因「歷史 tag 目前未託管」就當作本次 matched field——**直接比對歷史 raw field_tag 與 `matched.field_tag`**，故「舊 A、現只配 B」穩定判為 `matched-tag-mismatch`（重現情境⑤⑥被擋）。查詢在本 frame packet_log 落庫**前**執行，反映的是「事件到目前為止的 provenance」而非闖入的 duplicate。
+  - existing **non-NULL** scope 行為維持不變：**絕不覆寫**；不同 field 續記 `b4_scope_collision`。**CRC/MAC/TTL/HLC verdict、reason、wire bytes、frozen 契約全不變。**
+- **必修2 — 回歸測試（6 項全覆蓋）**：①A canonical→NULL→現只配 B→B 同 event_id verified duplicate：`action=dedupe`、scope 仍 NULL、canonical payload 不變、`eligible_events(...B...)==[]`、有 `b4_scope_repair_skip`/`matched-tag-mismatch` log（db 級 `test_cross_field_duplicate_never_repairs_null_scope` + client 級端到端 `test_cross_field_dedupe_repair_never_makes_event_eligible`）②A canonical→NULL→A verified duplicate：歷史 A tag 與 matched A 一致 → 正確修復為 A（既有 `test_legacy_null_scope_backfilled_on_verified_duplicate` 續綠）③歷史 ok raw_frame_hex 空白/壞 hex → duplicate 不修 scope（`test_duplicate_wont_repair_scope_from_unparseable_history`）④歷史 ok 佐證含兩個不同 tag → scope 保持 NULL（`test_duplicate_wont_repair_scope_from_conflicting_history`）⑤既有 non-NULL A + B collision → 保留 A、續記 `b4_scope_collision`（既有 `test_scope_collision_keeps_first_canonical_and_logs`）⑥frozen B4 verdict/reason 全不變（既有 mac/crc/ttl/replay/dedupe 測試全綠）。
+- **驗證（G1 證據，2026-07-13，本 repo）**：
+  - `python -m unittest discover -s tests` → **Ran 221 tests, OK (skipped=1)、exit 0**（follow-up-2 的 217 → **+4**：ingest 14→17〔cross-field/unparseable/conflict 三個 dedupe repair-skip〕、client 28→29〔端到端 eligible==[]〕）。skipped=1＝LAN live-pipeline bsim（Windows 無，與 E5 無關）。
+  - `python -X tracemalloc=25 -W always::ResourceWarning -m unittest discover -s tests` → **221 OK、`ResourceWarning` 0 條**（任何類別）。
+- frozen/scope 檢查: `git diff main -- docs/specs/cloud_api_v1.md docs/API_V1.md ignirelay_gateway/wire.py ignirelay_gateway/webapp` **空**；本輪變更僅 gateway repo 3 檔（`db.py` ＋ 測試 `test_gateway_ingest`／`test_cloud_sync_client`）；未動 `cloudsync.py`／`cli.py`／`cloud.py`／`cloudstore.py`／`config.py`／example／frozen 契約。tracked source 無 hardcoded secret/token；App `e4-app-cloud-integration` clean（未碰）；lab／field-node 未碰。
+- 只有 `security_check_status=='ok'` 可同步、v1 僅上行——兩鐵則本輪不變（scope repair 只在證據一致時發生、只碰帶 ok 佐證的列；未新增下行）。
+- **deviation / BLOCKED: none。**
+- next: 回報 Codex 最終覆審 E5-follow-up-3。通過才由 Owner/Codex 記 E5 sign-off；E6/E7/EC 未開，等 Owner/Codex 指令。E2 §10 VPS USER-GATE 仍待 Owner 真機回填（與本輪無關）。

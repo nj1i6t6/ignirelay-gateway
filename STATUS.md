@@ -960,3 +960,33 @@ E1 contract sign-off: 2026-07-09
 - **deviation / BLOCKED: none。**
 - next: 回報 Codex 最終覆審 E6（含 follow-up-1/2/3）。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
 - commit：`[E6-follow-up-3] close session races and stale empty states @ 17dd481` ＋ `docs: STATUS entry — E6-follow-up-3 READY-FOR-REVIEW @ 17dd481`
+
+## E6-follow-up-4 — durable logout teardown — READY-FOR-REVIEW（2026-07-14）
+
+分支 `e6-cloud-owner-console`（承 E6-follow-up-3 `17dd481`）。Codex 覆審裁定「follow-up-3 其餘內容接受」（獨立重跑 **252 OK/skipped=1**＝C4 bsim；session generation／延遲回應／stale empty state 皆修對；frozen diff 空），但點出 **最後 1 個真正的登出安全問題**，要求只補 durable logout、仍留本分支、**不改 frozen、不開 E7/EC、不 merge/push**。確認為真並修（無反駁）。
+
+### 一、阻擋（確認為真）
+- follow-up-3 的 logout 是 **fire-and-forget 且無 `keepalive`**：立即 `clearSession()` 清畫面正確，但登出 HTTP 完全不等待、也不 keepalive。若使用者立刻關頁／跳轉／網路失敗，該請求可能被取消 ⇒ **伺服器 session 與 HttpOnly cookie 仍有效，重開頁可能自動登入回去** —— 與凍結契約「logout 立即銷毀 session 並清 cookie」不符。另 logout 回 `204`，原 `apiGet()` 會嘗試 `res.json()`（應 `raw:true`）。
+
+### 二、修法（單一 fetch path，durable + keepalive）
+1. **保留「點登出立即 clearSession()」**：click handler 仍先同步 `clearSession()`（清 DOM＋遞增 session generation）＋顯示登入畫面，**不 await**。
+2. **`apiGet` 新增 additive `keepalive` option**：`if (options.keepalive) opts.keepalive = true;` 傳入 fetch opts —— **未新增第二條 fetch 路徑，`await fetch(` 仍僅 1 處**。
+3. **新增 `durableLogout()`（click 與 retry 共用）**：先 `setCloudLoginBusy(true)`（停用登入表單），再 **`await apiGet("/api/v1/auth/logout", {method:"POST", raw:true, silent:true, keepalive:true})`**；`keepalive` 讓 POST 能存活於立即關頁／跳轉，`raw` 避免對 204 呼叫 `res.json()`。成功 204 → 隱藏警告＋重新啟用登入表單；**失敗不得靜默** → 顯示警告 banner `cl-logout-error`「伺服器登出未完成，請檢查連線後重試…您的登入階段可能仍然有效」＋ `cl-logout-retry` 重試按鈕，且**登入表單保持暫停**（不得讓使用者誤以為 server session 已失效）。`clearSession()` 會重置此 banner／表單，讓 fresh 401／login 從乾淨狀態開始。retry 按鈕置於 form 之外，故 busy-lock 不會停用它。
+
+### 三、驗證
+- `python -X tracemalloc -W error::ResourceWarning -m unittest discover -s tests`：**254 OK（skipped=1＝bsim live-pipeline）**，較 follow-up-3 252 +2（server `test_logout_destroys_session_and_cookie`＝204＋事後 `/auth/session` 401＋Set-Cookie 清除；shell `test_logout_is_durable_and_keepalive`＝keepalive+raw+await 走 apiGet、retry 已接線、`await fetch(` 仍 1）；並更新 follow-up-3 `test_logout_clears_ui_before_network` 配合新 handler（DOM 仍同步清、handler 本身不 await）。**0 ResourceWarning**、QR decoder 續 non-skipped PASS。
+- DESIGN_LANGUAGE §6 gates 全空（gradient/CDN/external-URL 0，僅既有 E-CARE https regex；index.html+app.js 色字面值 0；true-emoji 0）；`data-sample` 0。
+- **frozen diff 空**：`docs/specs/cloud_api_v1.md`／`docs/API_V1.md`／`webapp/tokens.css`／`wire.py` 對 E5 base `2934d66` byte-identical。
+- 檔數：**3 gateway-only**（`webapp/app.js`、`webapp/index.html`、`tests/test_cloud_console.py`）；App `e4-app-cloud-integration`／`d0-hw-retarget`／lab／field-node 未碰。
+- **真 uvicorn（loopback，cloud form，owner1＋1 active 場域，TEST-ONLY 隨機 secret）＋ in-app 瀏覽器逐一驗證**：
+  - **durable success**：登入後延遲 logout POST 1200ms→按 logout；**pending 期間** `cloud-username`→「—」、login 顯示、登入表單 disabled（含 `cl-user`）、warning banner 隱藏、POST 仍 pending；**204 落地後** 表單重新啟用、banner 隱藏、`logoutStatus:204`；事後 `/auth/session` 回 **401（server session 真銷毀）**（`PASS:true`）。
+  - **failure not silent**：攔截讓 logout POST reject→按 logout；DOM 已清、warning banner **顯示**、登入表單**保持 disabled**、retry 按鈕在；還原網路後按 retry→banner 隱藏、表單啟用、事後 `/auth/session` 401（`PASS:true`）。
+  - **keepalive 實走**：攔截捕捉真實 logout fetch opts＝`{keepalive:true, method:"POST", credentials:"include"}`（`PASS:true`）—— 證 keepalive/raw 自單一 apiGet 路徑送出。
+  - 390 顯示 login overlay＋warning banner 時 **0 水平溢出**；網路全 loopback（零外網）；console 0 error。（截圖服務逾時＝既知 pane infra；改以 JS DOM 斷言＋fetch-opts 捕捉為客觀證據。app.js 靜態快取問題以換 port fresh origin 解。）
+
+### 四、deviation
+- 無新增 deviation。follow-up-1/2/3 之範圍/依賴說明續有效，本輪僅前端 durable-logout（未動 requirements/CLI/server 契約；logout 端點行為＝既有 E6 實作：驗 session→delete_session→204+delete_cookie）。
+- **安全紅線自檢**：logout 現 durable（keepalive）確實銷毀 server session＋清 HttpOnly cookie，符凍結契約；失敗顯式告警＋retry，不讓使用者誤判已登出；session cookie 仍隨 POST 送出、僅 UI 不再靜默；secret/token/password/session 未進 URL/log/localStorage/明碼 DOM；未改任何 frozen/wire 契約；`await fetch(` 仍單一路徑。
+- **deviation / BLOCKED: none。**
+- next: 回報 Codex 最終確認 E6（含 follow-up-1/2/3/4）。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
+- commit：`[E6-follow-up-4] make cloud logout teardown durable @ fc0fe9b` ＋ `docs: STATUS entry — E6-follow-up-4 READY-FOR-REVIEW @ fc0fe9b`

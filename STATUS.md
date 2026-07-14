@@ -990,3 +990,41 @@ E1 contract sign-off: 2026-07-09
 - **deviation / BLOCKED: none。**
 - next: 回報 Codex 最終確認 E6（含 follow-up-1/2/3/4）。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
 - commit：`[E6-follow-up-4] make cloud logout teardown durable @ fc0fe9b` ＋ `docs: STATUS entry — E6-follow-up-4 READY-FOR-REVIEW @ fc0fe9b`
+
+## E6-follow-up-5 — logout session-expiry deadlock fix — READY-FOR-REVIEW（2026-07-14）
+
+分支 `e6-cloud-owner-console`（承 E6-follow-up-4 `fc0fe9b`）。Codex 覆審裁定「follow-up-4 主要修正正確」（獨立重跑 **254 OK/skipped=1**＝C4 bsim；session generation／延遲回應／stale empty state／durable-logout 皆修對；frozen diff 空、分支 clean），但點出 **最後 1 個 session-expiry deadlock**，要求只補 follow-up-5、仍留本分支、**不改 frozen、不開 E7/EC、不 merge/push**。確認為真並修（無反駁）。
+
+### 一、阻擋（確認為真）
+- `durableLogout()` 把**所有**錯誤都當「登出尚未完成」→ 永久停用登入表單＋顯示 retry。但 session 超過 24h 或被撤銷時，後端 `POST /api/v1/auth/logout` 會在 `_require_session()` 合法回 **401**（`cloud.py`）。此時：伺服器 session 實際上**已不存在**，前端卻保持登入表單 disabled，按「重試登出」只會永遠再收 401，使用者只能**重新整理**才能恢復。follow-up-4 的 active-session `204` 測試通過，但**未覆蓋 expired/revoked-session 401**。
+
+### 二、修法（狀態碼分類；不全域吞 401）
+1. **`apiGet` 拋出的 HTTP error 帶可機驗 `.status`**：新增 `httpError(status,msg)`（`e.status = status`），兩處 throw 改 `throw httpError(401, "unauthorized")`／`throw httpError(res.status, ...)`；transport 失敗仍 `throw err`（無 `.status`）。故呼叫端可**靠狀態碼**分類，不靠顯示文字。
+2. **`durableLogout()` 依結果分類**：
+   - `204` → 登出成功：隱藏警告＋恢復登入表單。
+   - `401` → session 已不存在（過期／撤銷）：亦屬 **terminal success**——`if (!(e && e.status === 401))` 才顯示警告；401 落入 fall-through，隱藏警告＋恢復登入表單（**不再 dead-lock**）。
+   - network error／其他非成功 HTTP → teardown 未確認：維持警告 banner＋停用表單＋retry（不吞）。
+3. **保留既有保證**：click 當下先 `clearSession()` 立即清敏感 DOM；logout 仍走**單一** apiGet/fetch path（`await fetch(` 仍 1）；POST 帶 `keepalive:true`；204 用 `raw:true` 不解析 JSON。
+4. **401-as-success 僅限 durable logout 路徑**（`silent:true` 使 apiGet 不跑全域 `onCloudUnauthorized`）——401 在別處仍具權威、不被全域吞掉；未改 frozen `cloud_api_v1` 契約。
+
+### 三、驗證
+- `python -W error::ResourceWarning -m unittest discover -s tests`：**256 OK（skipped=1＝bsim live-pipeline）**，較 follow-up-4 254 +2：
+  - server `test_logout_of_revoked_session_answers_401`（login→`delete_session` 撤銷→logout 該 stale cookie 回 **401**；active-session `test_logout_destroys_session_and_cookie` 續驗 204+事後 401+cookie 清）。
+  - shell `test_durable_logout_treats_401_as_terminal_success`（`e.status = status`／`throw httpError(401,`／`throw httpError(res.status,` 皆在；`durableLogout` body 內 `e.status === 401` 於 `show("cl-logout-error", true)` 之前——即 401 略過警告 fall-through 恢復表單；warning 僅 1 處；success 路徑 `setCloudLoginBusy(false)`）。
+  - follow-up-3/4 既有 immediate DOM-clear／keepalive／raw／single-fetch-path 測試**無退化**。**0 ResourceWarning**、QR decoder 續 non-skipped PASS。
+- DESIGN_LANGUAGE §6 gates 全空（gradient/CDN/external-URL 0，僅既有 E-CARE https regex；index.html+app.js 色字面值 0；true-emoji 0）；`data-sample` 0。
+- **frozen diff 空**：`docs/specs/cloud_api_v1.md`／`docs/API_V1.md`／`webapp/tokens.css`／`wire.py` 對 E5 base `2934d66` byte-identical。
+- 檔數：**2 gateway-only**（`webapp/app.js`、`tests/test_cloud_console.py`；index.html 本輪未動——banner/retry markup 於 follow-up-4 已存在）；App `e4-app-cloud-integration`／`d0-hw-retarget`／lab／field-node 未碰。
+- **真 uvicorn（loopback，cloud form，owner1＋1 active 場域，TEST-ONLY 隨機 secret）＋ in-app 瀏覽器逐一驗證**（對 logout URL 注入決定性結果，不觸真 session）：
+  - **A 401（terminal success）**：`durableLogout` 回 `true`、登入表單**重新啟用**、warning 隱藏 → **deadlock 已修**。
+  - **B network error／C 5xx**：回 `false`、表單**保持 disabled**、warning banner＋retry 顯示。
+  - **D 失敗後 retry 遇 401**：回 `true`、表單恢復、warning 隱藏——**無永久 dead-lock**。
+  - **真 204**：攔截捕捉真實 logout fetch opts＝`{keepalive:true, method:"POST", credentials:"include", hasBody:false}`（單一 apiGet 路徑）；點真 logout→表單恢復、warning 隱藏、`cloud-username`→「—」；事後 `/auth/session` 回 **401（server session 真銷毀）**。
+  - console 0 error；網路全 loopback（零外網）。（截圖服務逾時＝既知 pane infra；改以 JS DOM 斷言＋fetch-opts 捕捉為客觀證據。keepalive POST 於 devtools 顯 `ERR_ABORTED` 係 renderer 交棒 browser process 的既知標註——伺服器 204＋事後 401 證請求確實完成。）
+
+### 四、deviation
+- 無新增 deviation。follow-up-1/2/3/4 之範圍/依賴說明續有效，本輪僅前端 logout 結果分類＋apiGet error status（未動 requirements/CLI/server 契約；logout 端點行為＝既有 E6 實作）。
+- **安全紅線自檢**：401 視為「已無有效 session」僅限 durable-logout 路徑（`silent:true`）；別處 401 仍具權威、未全域吞；logout 仍 durable（keepalive）銷毀 server session＋清 HttpOnly cookie；失敗顯式告警＋retry；secret/token/password/session 未進 URL/log/localStorage/明碼 DOM；未改任何 frozen/wire 契約；`await fetch(` 仍單一路徑。
+- **deviation / BLOCKED: none。**
+- next: 回報 Codex 最終覆審 E6（含 follow-up-1/2/3/4/5）。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
+- commit：`[E6-follow-up-5] recover login form after a 401 logout @ 921896d` ＋ `docs: STATUS entry — E6-follow-up-5 READY-FOR-REVIEW @ 921896d`

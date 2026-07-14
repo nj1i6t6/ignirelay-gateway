@@ -873,3 +873,33 @@ E1 contract sign-off: 2026-07-09
 - **deviation / BLOCKED: none（上列 4 點為交付範圍說明＋依賴追認旗標，非 blocker）。**
 - next: 回報 Codex 覆審 E6。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開，等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關；本輪以 loopback uvicorn+in-app 瀏覽器完成）。
 - commit：`docs: STATUS entry — E6 READY-FOR-REVIEW @ ed5a278`
+
+---
+
+## E6-follow-up — archived 隔離 + console consistency + QR 安全方案 — READY-FOR-REVIEW（2026-07-14）
+
+分支 `e6-cloud-owner-console`（承 E6 `ed5a278`）。Codex E6 覆審提五必修，本輪逐項落地；**未改 frozen `cloud_api_v1.md`/`API_V1.md`/wire/`tokens.css`，未開 E7/EC，未 merge/push；App `e4-app-cloud-integration`/`d0-hw-retarget`/lab/field-node 未碰。** 全部確認為真並修復（無反駁）。
+
+### 一、五必修（逐項）
+1. **archived 真正唯讀**（bug：原 `_require_field_role` 僅擋 staff，owner 仍可改）。新增 `mutation=True` gate：archived 場域對 **field PATCH／roster PATCH／staff-token rotate／SOS ack** 一律 `403 field_closed`（連 owner），owner 仍可 read/export、staff 仍 403。`closed` 不受影響（§4 政策/地圖仍可編）。UI 同步：`canManageField()=owner && status!=archived`，archived 隱藏名稱/生命週期/政策/名冊編輯/邀請/E-CARE 全部 mutation 控制，只留唯讀橫幅＋read/export。測 `test_archived_owner_cannot_mutate_anything`（六路 mutation 全 403 field_closed＋名稱未變）＋`test_archived_owner_only`（read 200/staff 403）。
+2. **E-CARE app-bundle 下行**（bug：原 §10.4 硬寫 `null`，App 永遠拿不到）。app-bundle 改回傳該 field 真實 `ecare_base_url`＋**完整 `ecare_api_key`**（§10.4 唯一授權全值路徑，僅對已驗證 member、走 TLS）；console GET/log 仍一律 masked（§12.4）；值納入 ETag stable content ⇒ 改金鑰即換 ETag。測 `test_ecare_full_only_in_app_bundle`（bundle 全值／console masked／他場域拿不到／改 key→ETag 變）＋`test_archived_member_bundle_403`＋`test_ecare_key_masked_never_full_never_logged`。
+3. **PATCH 原子性**（bug：原逐欄 set＋逐欄 commit，合法名稱＋非法 URL 會留半寫）。`patch_field` 先驗**整包＋lifecycle transition**，全合法才 `cloudstore.apply_field_patch` 單一 UPDATE＋單一 commit（全有或全無）。測 `test_patch_is_atomic_on_partial_invalid`（合法名＋非法 https URL→400、名稱與 ecare 皆不變）＋`test_patch_invalid_name_does_not_apply_status`。
+4. **切換/登出/401 隔離**（bug：慢回應覆蓋新場域、clearAllPanels 未清 KPI、401 未清 DOM）。加單調 `fieldEpoch`：switch/logout/401 各遞增；所有 field-scoped async（refresh 四路、refreshResolved、refreshEvents、refreshManage、patchField）render 前核對 `(fid,epoch)`，不符即丟。`clearAllPanels` 併清 KPI＋橫幅；`onCloudUnauthorized` 先清 DOM 再顯示登入。測 `test_field_switch_has_epoch_guard`（結構）；**deterministic delayed-response 於真瀏覽器驗證**：monkeypatch fetch 延遲 F1 1600ms→切 F1 再切 F2（archived），F1 慢回應 resolve 後 `mg-fid` 仍為 F2、archived 橫幅仍在（`stalePaintPrevented:true`）。
+5. **QR 契約採安全方案**：移除 HTTP `member-qr.svg` read-back＋staff rotate 回應的 `staff_qr_svg`（join secret 依 §12.4 無 readback 端點）。保留 `fieldqr.py`＋`segno`，改由 CLI `field-add`／`staff-token-rotate` 的 `--qr-out <dir>` 一次性產可列印 mode-600 SVG 海報；rotate HTTP 只回明碼 token 一次（畫面僅顯示尾碼），web 僅顯示「海報於建立/輪換當下由 CLI 產生」狀態、無 secret/token 全文。`pyzbar` 移到 `requirements-dev.txt`（正式 `requirements.txt` 不含）；`segno==1.6.6` 續留 runtime。QR 專項 gate 於本機（有 zbar 後端）**non-skipped PASS**：`test_cli_issues_decodable_member_and_staff_qr`（CLI 產出的真 SVG 由獨立 zbar decoder 解回精確 IGNI1、成員/staff 皆對，且 SVG 內無 b64 secret 明碼）。並移除地圖 empty-state 的「將於 E7 提供」內部里程碑字樣。
+
+### 二、驗證
+- `python -m unittest discover -s tests`：**243 OK（skipped=1＝Windows 無 bsim 的 live-pipeline）**，較 E6 的 238 +5 net（新增 archived-full-readonly／atomic-patch×2／ecare-app-bundle×2／rotate-no-qr／no-member-qr-endpoint／cli-qr-decode×2／epoch-guard；移除 5 個舊 member-qr HTTP 測試）。
+- `python -W always::ResourceWarning -X tracemalloc`：**0 ResourceWarning**。
+- DESIGN_LANGUAGE §6 gates 逐條：gradient 0／CDN 0／external-URL 0（webapp 三檔已無任何字面 `https://`）／index.html+app.js 色字面值 0／app.css 非 `var(--ig-*)` 色 0／true-emoji 0；`data-sample` 0；`TODO_CONTRACT|PLACEHOLDER|TBD|FIXME` 0。
+- **frozen diff 空**：`cloud_api_v1.md`／`API_V1.md`／`tokens.css`／`wire` 對 E5 base `2934d66` 零改。
+- 檔數：12 gateway-only（11 改＋新 `requirements-dev.txt`）；App/lab/field-node 未碰。
+- **真 uvicorn（loopback:8099，cloud form，TEST-ONLY 隨機 field secret）＋ in-app 瀏覽器煙霧**：cloud 模式偵測（cloud-login 顯示、localStorage 空、session cookie HttpOnly 不見於 JS）；登入後 password 欄清空、localStorage 仍空；場域切換器列 active＋archived；切 archived→KPI 歸「—」、唯讀橫幅、mutation 卡全隱、role chip 仍「場域主」；delayed-response 競態守衛如上；logout 清 KPI/roster/DOM 並回登入；**網路請求全為 127.0.0.1:8099（零外網主機）**、console 0 error；水平溢出於 1440/1024/390（＋appbar）與各 panel 全 0。（截圖服務逾時＝既知 pane infra 問題，非 app；改以 JS 量測 `scrollWidth−clientWidth` 為客觀證據。）
+
+### 三、deviation（明列，交 Codex 覆審）
+1. **附錄 F 依賴（G13）**：`segno==1.6.6`（runtime，純 Python 零依賴 QR SVG）留存；`pyzbar==0.1.9`＋`Pillow==12.1.1` **移至 `requirements-dev.txt`（TEST-ONLY，正式 VPS 不裝）**。附錄 F 尚未列 QR 庫，旗標請 Owner 追認 `segno` runtime 條目。未動 master plan（G11）。
+2. **QR＝一次性 CLI issuance（已解 §12.4 張力）**：join QR 承載 field secret，依 §4.1 只在 `field-add`／`staff-token-rotate` 當下由 CLI 產可列印 SVG，**無任何 HTTP/web readback**（§12.4「join secret 無 readback 端點」硬規已滿足）；未改 frozen spec。
+3. **E-CARE app-bundle 全值本輪已交付（supersede E6 的 EC 延後）**：E6 曾將 app-bundle ecare 延 EC-1；Codex 指正契約 §10.4 明定 app-bundle 為唯一全值路徑，故本輪落地全值下行＋ETag 覆蓋，console 端仍 masked。EC 系列僅剩 proxy/端點（`/ecare/…`）。
+- **安全紅線自檢**：角色於 API 層強制（非僅隱藏鈕）；未新增 PII；owner note 不進 wire/app-bundle（測證）；E-CARE key 全值只走 app-bundle、其餘一律 masked、永不進 log；未記 secret/token/password/session；未改任何 frozen/wire 契約。
+- **deviation / BLOCKED: none（上列 3 點為範圍/依賴說明，非 blocker）。**
+- next: 回報 Codex 覆審 E6-follow-up。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
+- commit：`docs: STATUS entry — E6-follow-up READY-FOR-REVIEW @ c1f4981`

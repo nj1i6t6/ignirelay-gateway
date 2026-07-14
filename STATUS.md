@@ -1028,3 +1028,37 @@ E1 contract sign-off: 2026-07-09
 - **deviation / BLOCKED: none。**
 - next: 回報 Codex 最終覆審 E6（含 follow-up-1/2/3/4/5）。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
 - commit：`[E6-follow-up-5] recover login form after a 401 logout @ 921896d` ＋ `docs: STATUS entry — E6-follow-up-5 READY-FOR-REVIEW @ 921896d`
+
+---
+
+## [2026-07-14] E6 sign-off — accept cloud owner/staff console @ 921896d — 執行者：Owner 授權 / Codex 最終覆審 PASS（STATUS-only）
+
+- **Codex 最終覆審 E6：PASS，Owner 授權正式簽核。本 entry 僅追加 STATUS，零 code/spec/契約變更。**
+- **接受的 functional commits（分支 `e6-cloud-owner-console`，自 E5 sign-off tip `2934d66` 建立）**：
+  - `ed5a278` `[E6] cloud owner and staff console`
+  - `c1f4981` `[E6-follow-up] enforce archived isolation and console consistency`
+  - `f5dcdfd` `[E6-follow-up-2] complete field isolation and safe invite rotation`
+  - `17dd481` `[E6-follow-up-3] close session races and stale empty states`
+  - `fc0fe9b` `[E6-follow-up-4] make cloud logout teardown durable`
+  - `921896d` `[E6-follow-up-5] recover login form after a 401 logout`
+- **最終 gate（於 `921896d`）**：
+  - `python -W error::ResourceWarning -m unittest discover -s tests`：**256 tests OK（skipped=1＝C4 bsim live-pipeline）**；**ResourceWarning gate 通過（0 warning）**。
+  - frozen contracts diff **空**：`docs/specs/cloud_api_v1.md`／`docs/API_V1.md`／`webapp/tokens.css`／`ignirelay_gateway/wire.py` 對 E5 base `2934d66` **byte-identical**。
+  - gateway tree clean；分支未 merge、未 push。
+- **Codex 獨立確認的收尾不變量（E6-follow-up-5）**：
+  - `401` **只有** durable logout 路徑視為終態成功；其他 API 的 `401` 行為**未放寬**（仍走全域 `onCloudUnauthorized`／登入）。
+  - `204`、`raw:true`、`keepalive:true`、click 當下立即清 DOM 全保留。
+  - 網路錯誤與非 `401` HTTP 錯誤仍**鎖定登入表單並顯示重試**。
+- **E6 sign-off 明列（接受的安全/單源不變量，跨全部 follow-up）**：
+  - **單源、不 fork**：同一份 `webapp/` 依 server capabilities 切 LAN／cloud，`await fetch(` 仍**單一路徑**；同一份 server 無第二實作。
+  - **role enforcement 於 API 層**：member 無 console（相關讀取 401）；staff 只讀、每個 management mutation 403；owner 可管理。
+  - **archived 真唯讀**：mutation→403 `field_closed`（連 owner）；UI 隱藏 mutation 卡＋橫幅。
+  - **field isolation**：`fieldEpoch` 守衛使慢回應不會畫錯場域；`clearSession()`＋`clearAllPanels()` 於 switch／logout／401 清 identity＋field DOM＋empty-state，切場域載入失敗不殘留上一場域結論。
+  - **session 安全**：`sessionEpoch` 阻止 session resurrection（慢的合法 200 被丟棄）；logout durable（`keepalive` 真銷毀 server session＋清 HttpOnly cookie），失敗顯式告警＋retry，過期/撤銷 401 恢復登入而不 dead-lock。
+  - **join secret 無 HTTP readback（§12.4）**：QR＝一次性 CLI issuance；web 無 staff-token rotate／readback。
+  - **E-CARE 全值僅於 authenticated member app-bundle（§10.4）**，console 一律 masked、不入 log。
+  - secret／token／password／session 未進 URL／log／localStorage／明碼 DOM；未改任何 frozen／wire 契約與 B4 驗證。
+- **未宣稱 Stage E DONE**：E6＝雲端場域主後台 sign-off；**E7／EC 尚未開**（本 entry 後方可依 Owner 指令開 E7）；E2 §10 真 VPS USER-GATE 仍待 Owner 部署回填（與 E6 本地驗收無關）。
+- **正式階段狀態**：E1 DONE、E3 DONE、E4 sign-off、E5 sign-off、**E6 sign-off DONE**（本 entry）；E2＝VPS USER-GATE pending。下一步＝Owner 授權開 **E7 自訂地圖校準**（gateway 新分支 `e7-custom-map` 自本 E6 sign-off tip 建立；App 新分支 `e7-custom-map` 自 `e4-app-cloud-integration` 建立；main／`d0-hw-retarget` 不碰、不 merge、不 push）。
+- **deviation \ BLOCKED: none。**
+- commit: `docs: E6 sign-off — accept cloud owner/staff console @ 921896d`

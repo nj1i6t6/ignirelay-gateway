@@ -933,3 +933,30 @@ E1 contract sign-off: 2026-07-09
 - **deviation / BLOCKED: none。**
 - next: 回報 Codex 最終覆審 E6（含 follow-up-1/2）。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
 - commit：`[E6-follow-up-2] complete field isolation and safe invite rotation @ f5dcdfd` ＋ `docs: STATUS entry — E6-follow-up-2 READY-FOR-REVIEW @ f5dcdfd`
+
+## E6-follow-up-3 — 關閉 session race + 消除 stale empty state — READY-FOR-REVIEW（2026-07-14）
+
+分支 `e6-cloud-owner-console`（承 E6-follow-up-2 `f5dcdfd`）。Codex 覆審裁定「E6-follow-up-2 的後端、CLI 與主要 epoch 修正接受」（獨立重跑 **248 OK/skipped=1**＝C4 bsim live；QR decoder 確有執行；archived／E-CARE／PATCH 原子性／CLI 海報寫入失敗不輪換 token 皆修對；frozen diff 空），但點出 **2 個前端阻擋**，要求只做 follow-up-3、仍留本分支、**不改 frozen、不開 E7/EC、不 merge/push**。逐項確認為真並修（無反駁）。
+
+### 一、兩必修（逐項）
+1. **關閉 session resurrection race**（bug：①`logout` 等 logout HTTP 完成後才清畫面，網路卡住時資料一直可見；②`refreshSessionField` 無 generation guard，舊 `/auth/session` 回應可在登出後重填場域選單；③`cloudBootstrap()` 同型風險）。新增單調 `sessionEpoch`，由 `clearSession()` 遞增（同時遞增 `fieldEpoch`）；`onCloudUnauthorized`（401）與 logout 皆走 `clearSession()`。**logout 改為先 `clearSession()`＋顯示登入畫面（同步清 DOM），再 best-effort、不 await 的 logout POST**（`.catch(()=>{})`）——網路 stalled 不再把場域資料留在畫面。`cloudBootstrap()` 與 `refreshSessionField()` **在 await 前 capture `sessionEpoch`、回應後 `!== sessionEpoch` 即丟棄**，不重填 `sessionUser`/`sessionFields`/使用者名稱/switcher、不再呼叫 `onSession`/`applyRole`。所有寫 session identity 的 async 路徑（此二者為僅有入口）皆受同一 generation 保護。
+2. **清掉所有 field-specific empty state**（bug：`clearAllPanels` 未隱藏 `sos-empty`/`events-empty`/`presence-empty`/`nodes-empty` 等；A 無 SOS 顯示 `sos-empty`，切到 B 後載入失敗仍顯示 B「沒有 SOS」＝救災看板不可接受的錯誤結論）。`clearAllPanels()` 現先隱藏 `sos-empty`／`sos-resolved-empty`／`events-empty`／`presence-empty`／`nodes-empty`／`roster-empty`；**新場域成功載入後才由各 render function 決定是否顯示 empty state**。⇒ 場域切換後若網路失敗，絕不顯示上一場域或失敗載入的「沒有 SOS／沒有節點」結論。
+3. **邀請卡英文 `issuance` → 一般使用者看得懂的中文**：`一次性 issuance 管理` → `一次性核發管理`；`mg-invite-status`＝「邀請與輪換由伺服器端一次性核發管理。」。
+
+### 二、驗證
+- `python -X tracemalloc -W error::ResourceWarning -m unittest discover -s tests`：**252 OK（skipped=1＝bsim live-pipeline）**，較 follow-up-2 248 +4（`test_session_identity_writes_are_generation_guarded`／`test_logout_clears_ui_before_network`／`test_clear_panels_hides_field_empty_states`／`test_invite_card_is_plain_chinese`；並更新 `test_field_switch_has_epoch_guard` 以配合 logout/401 集中於 `clearSession()` 遞增的新架構）；**0 ResourceWarning**。QR decoder gate 續 non-skipped PASS。
+- DESIGN_LANGUAGE §6 gates 逐條：gradient 0／CDN 0／external-URL 0（僅既有 E-CARE https 驗證 regex）／index.html+app.js 色字面值 0／true-emoji 0；`data-sample` 0。
+- **frozen diff 空**：`docs/specs/cloud_api_v1.md`／`docs/API_V1.md`／`webapp/tokens.css`／`wire.py` 對 E5 base `2934d66` byte-identical。
+- 檔數：**3 gateway-only**（`webapp/app.js`、`webapp/index.html`、`tests/test_cloud_console.py`）；App `e4-app-cloud-integration`／`d0-hw-retarget`／lab／field-node 未碰。
+- **真 uvicorn（loopback:8099，cloud form，2 場域 F1/F2 active，TEST-ONLY 隨機 secret）＋ in-app 瀏覽器 deterministic delayed-response 逐一驗證**：
+  - **session resurrection**：login（switcher 2、`sessionFields` 2）→ 攔截延遲 `/auth/session` 800ms 且延遲 `/auth/logout` 2500ms（讓 server session 仍活）→ `refreshSessionField()` 後立即 logout → 該延遲 `/auth/session` 以**有效 200** resolve；事後 `cloud-username`→「—」、switcher 0、`sessionFields`=0、cloud-login 顯示（`PASS:true`）——即一個「本會重填」的合法 200 被 generation guard 正確丟棄。
+  - **delayed logout HTTP**：延遲 logout POST 3000ms→按 logout；**即刻** `cloud-username`→「—」、switcher 0、cloud-login 顯示，且該 logout POST 仍 pending（`logoutStillPending:true`）——畫面清除不受網路 gate（`PASS:true`）。
+  - **stale empty state**：F1（0 SOS，真 poll）`sos-empty` 顯示、`kpi-sos`＝「0」→ 攔截讓 F2 所有請求失敗→`switchField(F2)`；事後 `sos-empty` **隱藏**、`sos-active` 0 子節點、`kpi-sos`→「—」（非殘留「0」）、`nodes-empty` 亦隱藏（`PASS:true`）。
+  - 水平溢出於 **1440/1024/390**（manage＋sos）全 **0**；**網路請求全 127.0.0.1:8099（零外網主機）**；console 0 error。（截圖服務逾時＝既知 pane infra 問題，非 app；改以 JS `scrollWidth−clientWidth` 與 DOM 斷言為客觀證據。）
+
+### 三、deviation
+- 無新增 deviation。follow-up-1/2 之範圍/依賴說明（`segno` runtime／`pyzbar`+`Pillow` 移 dev、QR＝一次性 CLI issuance、E-CARE app-bundle 全值、web 無 staff-rotate）續有效，本輪未更動 requirements/依賴/CLI。
+- **安全紅線自檢**：join secret 無 HTTP readback（§12.4）續守；secret/token/password/session 未進 URL/log/localStorage/明碼 DOM；角色仍於 API 層強制；logout best-effort POST 仍帶 session cookie（伺服器端 session 照常銷毀），僅 UI 清除不再等待網路；未改任何 frozen/wire 契約。
+- **deviation / BLOCKED: none。**
+- next: 回報 Codex 最終覆審 E6（含 follow-up-1/2/3）。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
+- commit：`[E6-follow-up-3] close session races and stale empty states @ 17dd481` ＋ `docs: STATUS entry — E6-follow-up-3 READY-FOR-REVIEW @ 17dd481`

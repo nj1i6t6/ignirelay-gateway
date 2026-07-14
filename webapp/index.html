@@ -207,16 +207,11 @@
     </div>
 
     <div class="card owner-only" id="mg-invite-card">
-      <h2>邀請 QR 海報</h2>
-      <p class="sub">邀請 QR 內含場域邀請碼。為保護邀請碼，可列印海報<strong>只在「建立場域 /
-        輪換 staff token」的當下</strong>由伺服器 CLI 產生（<code>--qr-out</code>）；
-        本後台不提供事後重新產生或明碼回讀。</p>
-      <div class="btn-row">
-        <button class="btn" id="btn-staff-rotate" type="button">輪換 staff token</button>
-      </div>
-      <div class="sub" id="mg-staff-note"></div>
-      <p class="sub">列印海報：於伺服器執行 <code>field-add</code> 或
-        <code>staff-token-rotate --qr-out &lt;目錄&gt;</code> 取得可列印 SVG。</p>
+      <h2>邀請與 staff token</h2>
+      <p class="sub">邀請 QR 內含場域邀請碼。邀請碼與 staff token 的發放、輪換一律由伺服器端
+        一次性 issuance 管理；本後台<strong>不提供線上輪換</strong>，也不提供邀請碼 /
+        token 的明碼回讀。</p>
+      <div class="sub" id="mg-invite-status">邀請與輪換由一次性 issuance 管理。</div>
     </div>
 
     <div class="card owner-only" id="mg-ecare-card">

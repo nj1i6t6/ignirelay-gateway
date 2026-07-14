@@ -174,10 +174,22 @@ function showCloudLogin(withError) {
 function hideCloudLogin() { show("cloud-login", false); }
 function onCloudUnauthorized() {
   fieldEpoch++;                      // invalidate any in-flight field responses
-  clearAllPanels();                  // drop the previous field's data from the DOM
-  curFid = null; curRole = null;     // stop the poll until re-auth
+  clearSession();                    // drop identity + the field's data from the DOM
   setConn(false, lastOkMs);
   showCloudLogin(false);
+}
+
+// Wipe every trace of the signed-in principal AND the selected field. Used by
+// logout and by a 401 (session expired / revoked). After this the DOM carries
+// no username, no field-switcher options and no panel / management / detail
+// residue, so a re-login — possibly as a different account — can never surface
+// the previous session's data (E6-follow-up-2 必修2).
+function clearSession() {
+  sessionUser = null; sessionFields = []; curFid = null; curRole = null;
+  setText("cloud-username", "—");
+  const sel = byId("field-switch"); if (sel) clear(sel);
+  show("field-role", false);
+  clearAllPanels();
 }
 
 byId("cloud-login-form").addEventListener("submit", async (e) => {
@@ -203,8 +215,7 @@ byId("logout").addEventListener("click", async () => {
   fieldEpoch++;                      // invalidate any in-flight field responses
   try { await apiGet("/api/v1/auth/logout", { method: "POST", silent: true }); }
   catch (e) { /* ignore */ }
-  sessionUser = null; sessionFields = []; curFid = null; curRole = null;
-  clearAllPanels();
+  clearSession();
   showCloudLogin(false);
 });
 
@@ -313,12 +324,14 @@ function renderSosActive(active) {
 }
 
 async function ackSos(eventId, btn) {
+  const g = fieldGuard();
   try {
     await apiGet(apiBase() + "/sos/" + eventId + "/ack", { method: "POST", body: {} });
-    acked.add(eventId);
-    btn.disabled = true;
-    btn.textContent = "已確認處理";
-  } catch (e) { /* setConn / 401 already handled in apiGet */ }
+  } catch (e) { return; }   // setConn / 401 already handled in apiGet
+  if (guardStale(g)) return;   // switched away before the ack returned — no residue
+  acked.add(eventId);
+  btn.disabled = true;
+  btn.textContent = "已確認處理";
 }
 
 /* Resolved SOS: derive from the events feed (same first_seen LWW key the API
@@ -472,9 +485,12 @@ function monoCell(text, full) {
 }
 
 async function openDetail(id) {
+  const g = fieldGuard();
   let d;
   try { d = await apiGet(apiBase() + "/events/" + id); }
   catch (e) { return; }
+  if (guardStale(g)) return;   // switched away mid-flight — never open field A's
+                               // detail over field B
   renderDetail(d);
   show("detail", true);
 }
@@ -584,9 +600,12 @@ function renderNodes(rows) {
 async function downloadExport(kind) {
   const path = apiBase() + (kind === "csv" ? "/export.csv" : "/export.json");
   const name = kind === "csv" ? "ignirelay-events.csv" : "ignirelay-events.json";
+  const g = fieldGuard();
   try {
     const res = await apiGet(path, { raw: true });
+    if (guardStale(g)) return;   // switched away — never save field A's export while on B
     const blob = await res.blob();
+    if (guardStale(g)) return;
     const url = URL.createObjectURL(blob);
     const a = el("a"); a.href = url; a.download = name;
     document.body.append(a); a.click(); a.remove();
@@ -794,16 +813,31 @@ function applyRole() {
 
 function clearAllPanels() {
   acked.clear();
+  // dashboard + roster + lifecycle table bodies
   ["sos-active", "sos-resolved", "events-body", "presence-body",
-   "nodes-body", "roster-body"].forEach((id) => { const n = byId(id); if (n) clear(n); });
+   "nodes-body", "roster-body", "mg-transitions"].forEach((id) => {
+    const n = byId(id); if (n) clear(n);
+  });
   // KPIs are field-scoped too — reset them so a switch/logout/401 never leaves
   // the previous field's counts on screen (fix: E6-follow-up).
   ["kpi-sos", "kpi-events", "kpi-presence", "kpi-nodes"].forEach((id) => setText(id, "—"));
+  // Management readouts are field-scoped — blank the field identity / policy /
+  // E-CARE lines so a FAILED load of a NEW field can never keep showing the
+  // PREVIOUS field's values (E6-follow-up-2 必修2).
+  ["mg-fid", "mg-name", "mg-created", "mg-changed", "mg-status"].forEach((id) => setText(id, "—"));
+  setText("mg-policy-current", "目前：—");
+  setText("ecare-current", "目前金鑰：—");
   show("mg-archived-banner", false);
+  show("mg-archived-note", false);
   ["ecare-url", "ecare-key", "mg-name-input"].forEach((id) => {
     const n = byId(id); if (n) n.value = "";
   });
-  setText("mg-staff-note", "");
+  // event-detail overlay is field-scoped — close it and drop its body.
+  show("detail", false);
+  { const b = byId("detail-body"); if (b) clear(b); }
+  // map mount is field-scoped — reset to the empty state (no stale tiles/markers).
+  { const m = byId("map-mount"); if (m) { clear(m); show("map-mount", false); } }
+  show("map-empty", true);
   evFilter.offset = 0;
 }
 
@@ -913,8 +947,10 @@ async function patchField(body) {
 }
 
 async function patchRoster(anon8, body) {
+  const g = fieldGuard();
   try { await apiGet(apiBase() + "/roster/" + anon8, { method: "PATCH", body }); }
   catch (e) { return; }
+  if (guardStale(g)) return;   // switched away — do not re-load the new field off the old patch
   refreshManage();
 }
 
@@ -946,22 +982,16 @@ byId("btn-ecare-clear").addEventListener("click", () => {
   patchField({ ecare_api_key: null });
 });
 
-/* ── staff-token rotation ─────────────────────────────────────────────────
- * Rotates the staff invite token. The response carries the plaintext token
- * ONCE; the console shows only its masked tail — never the full token, and no
- * QR (the join secret has no HTTP read-back, §12.4). The printable staff QR is
- * issued by the CLI `staff-token-rotate --qr-out` at this same moment. */
-byId("btn-staff-rotate").addEventListener("click", async () => {
-  if (!window.confirm("輪換後，舊的 staff token / QR 會立即失效。確定要輪換嗎？")) return;
-  let res;
-  try { res = await apiGet(apiBase() + "/staff-token/rotate", { method: "POST", body: {} }); }
-  catch (e) { return; }
-  const tok = res.staff_invite_token || "";
-  const tail = tok.length > 4 ? "…" + tok.slice(-4) : "…";
-  setText("mg-staff-note",
-          "已輪換 staff token（僅顯示尾碼 " + tail + "）。可列印 QR 海報請於伺服器以 "
-          + "staff-token-rotate --qr-out <目錄> 於此刻取得。");
-});
+/* ── staff-token rotation — CLI-only ──────────────────────────────────────
+ * There is deliberately NO web control that rotates the staff token. A web
+ * rotate would invalidate the old QR the instant it is pressed yet cannot hand
+ * back a printable poster for the new one (the join secret has no HTTP read-back,
+ * §12.4) — a destructive, useless button. Invite issuance and staff-token
+ * rotation happen out-of-band via the CLI (`field-add` / `staff-token-rotate
+ * --qr-out`), which writes the printable poster atomically at that moment. The
+ * console shows only a static status line (index.html #mg-invite-status). The
+ * frozen HTTP rotate endpoint still exists (contract) but is not called here.
+ * (E6-follow-up-2 必修3.) */
 
 /* expose utils (keeps the template contract: relTime / setConn / apiGet) */
 window.IgniShell = { relTime, setConn, apiGet };

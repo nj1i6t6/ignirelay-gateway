@@ -93,6 +93,46 @@ class CloudCliTests(unittest.TestCase):
         self.assertNotEqual(d0, d1)
         self.assertTrue(cloudauth.token_matches(out["staff_invite_token"], d1))
 
+    def test_staff_rotate_writes_poster_then_commits(self) -> None:
+        # Happy path with --qr-out: the poster is written AND the token rotates.
+        fid = _run("field-add", self.cfgpath, name="F",
+                   base_url="https://cloud.example.org")["field_id_hex"]
+        conn = self._conn(); d0 = cloudstore.staff_token_digest(conn, fid); conn.close()
+        with tempfile.TemporaryDirectory() as d:
+            out = _run("staff-token-rotate", self.cfgpath, field=fid, qr_out=d,
+                       base_url="https://cloud.example.org")
+            self.assertTrue(Path(out["qr_posters"]["staff"]).exists())
+        conn = self._conn(); d1 = cloudstore.staff_token_digest(conn, fid); conn.close()
+        self.assertNotEqual(d0, d1)
+
+    def test_staff_rotate_poster_write_failure_keeps_old_token(self) -> None:
+        # E6-follow-up-2 必修3/#6: if the poster cannot be written, the command
+        # MUST fail and the OLD staff token digest MUST be completely unchanged
+        # (no dead rotation — old QR keeps working).
+        fid = _run("field-add", self.cfgpath, name="F",
+                   base_url="https://cloud.example.org")["field_id_hex"]
+        conn = self._conn(); d0 = cloudstore.staff_token_digest(conn, fid); conn.close()
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch("ignirelay_gateway.cli._write_svg_600",
+                            side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    _run("staff-token-rotate", self.cfgpath, field=fid, qr_out=d,
+                         base_url="https://cloud.example.org")
+        conn = self._conn(); d1 = cloudstore.staff_token_digest(conn, fid); conn.close()
+        self.assertEqual(d0, d1)   # unchanged — the rotation never committed
+
+    def test_staff_rotate_refuses_archived(self) -> None:
+        fid = _run("field-add", self.cfgpath, name="F", base_url=None)["field_id_hex"]
+        conn = self._conn()
+        for st in ("active", "closed", "archived"):
+            cloudstore.set_field_status(conn, fid, st, 1)
+        d0 = cloudstore.staff_token_digest(conn, fid)
+        conn.close()
+        with self.assertRaises(SystemExit):
+            _run("staff-token-rotate", self.cfgpath, field=fid)
+        conn = self._conn(); d1 = cloudstore.staff_token_digest(conn, fid); conn.close()
+        self.assertEqual(d0, d1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -102,6 +102,18 @@ def zbar_decode_svg(svg: str):
     return res[0].data.decode() if res else None
 
 
+def _fn_body(js: str, decl: str) -> str:
+    """Return the source slice from a function declaration up to the next
+    top-level declaration / handler — a robust-enough window to assert that a
+    given async continuation guards its own DOM writes."""
+    i = js.index(decl)
+    after = i + len(decl)
+    stops = [js.find(d, after) for d in ("\nasync function ", "\nfunction ",
+                                         "\nbyId(", "\ndocument.", "\nwindow.")]
+    stops = [x for x in stops if x != -1]
+    return js[i:(min(stops) if stops else len(js))]
+
+
 class _CaptureLogs:
     """Collect every log message emitted on the root logger for the block."""
     def __enter__(self):
@@ -482,6 +494,35 @@ class CloudWebappShellTests(unittest.TestCase):
         self.assertGreaterEqual(js.count("fieldEpoch++"), 3)
         # the poll discards a stale field response before rendering.
         self.assertIn("if (guardStale(g)) return", js)
+        # EVERY field-scoped async continuation — not just the poll — captures a
+        # guard and re-checks it after its await before touching DOM / global
+        # state / triggering a download (E6-follow-up-2 必修1).
+        for decl in ("async function ackSos(", "async function openDetail(",
+                     "async function downloadExport(", "async function patchRoster(",
+                     "async function patchField(", "async function refreshManage(",
+                     "async function refreshEvents(", "async function refreshResolved("):
+            self.assertIn("guardStale", _fn_body(js, decl), decl)
+
+    def test_switch_logout_401_clear_cross_field_residue(self) -> None:
+        js = self.client.get("/app.js").text
+        # one place drops identity + field DOM on switch / logout / 401.
+        self.assertIn("function clearSession", js)
+        self.assertIn("clearSession()", js)
+        # identity is cleared (username + the field switcher), not just tables.
+        self.assertIn('setText("cloud-username"', js)
+        # clearAllPanels resets the management readouts, the detail overlay and
+        # the map mount — so a failed load of a new field shows nothing stale.
+        for frag in ('"mg-fid"', '"mg-policy-current"', 'setText("ecare-current"',
+                     'show("detail", false)', '"map-mount"'):
+            self.assertIn(frag, js, frag)
+
+    def test_web_has_no_staff_token_rotation(self) -> None:
+        html = self.client.get("/").text
+        js = self.client.get("/app.js").text
+        # the destructive web rotate button + call are gone; invites are CLI-issued.
+        self.assertNotIn('id="btn-staff-rotate"', html)
+        self.assertNotIn("staff-token/rotate", js)
+        self.assertIn('id="mg-invite-status"', html)
 
 
 if __name__ == "__main__":

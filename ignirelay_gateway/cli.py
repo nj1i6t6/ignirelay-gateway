@@ -244,19 +244,38 @@ def _cloud_dispatch(args, config_path: Path, cfg, conn, now: int) -> int:
         field_row = cloudstore.get_field(conn, args.field)
         if field_row is None:
             raise SystemExit(f"unknown field {args.field}")
+        if field_row["status"] == "archived":
+            raise SystemExit(f"field {args.field} is archived (read-only); "
+                             "cannot rotate the staff token")
         plain, digest = cloudauth.new_token()
+        qr_out = getattr(args, "qr_out", None)
+        base_url = getattr(args, "base_url", None) or cfg.public_base_url
+        secret = _cfg_field_secret(cfg, args.field)
+        posters: dict = {}
+        if qr_out:
+            # SAFE ROTATION (§4.1): the printable staff poster must exist on disk
+            # BEFORE the new token digest is committed. Validate everything the
+            # SVG needs up front and write it first; only a successful write
+            # reaches the commit below — so a write failure leaves the OLD staff
+            # token fully valid, never a dead rotation (Codex E6-fu2 #6).
+            if secret is None:
+                raise SystemExit(f"field {args.field} secret not in this config "
+                                 "store; cannot issue the staff QR poster")
+            if not base_url or not base_url.startswith("https://"):
+                raise SystemExit("--qr-out needs an https public base URL "
+                                 "(config public_base_url or --base-url)")
+            posters = _issue_qr_posters(qr_out, args.field, field_row["name"],
+                                        secret, base_url, staff_plain=plain,
+                                        member=False)
+            if not posters.get("staff"):
+                raise SystemExit("staff QR poster was not written; "
+                                 "the staff token was left unchanged")
+        # The poster (if requested) is safely on disk — only NOW commit the new
+        # digest, invalidating the old staff token.
         cloudstore.set_staff_token(conn, args.field, digest, now)
         out = {"field": args.field, "staff_invite_token": plain,
                "rotated_ms": now, "note": "SHOWN ONCE; old staff QRs stop "
                "granting roster-staff immediately."}
-        base_url = getattr(args, "base_url", None) or cfg.public_base_url
-        secret = _cfg_field_secret(cfg, args.field)
-        # Re-issue only the STAFF poster (the member secret is unchanged by a
-        # staff-token rotation). Needs the field secret in this config store.
-        posters = _issue_qr_posters(getattr(args, "qr_out", None), args.field,
-                                    field_row["name"], secret, base_url,
-                                    staff_plain=plain, member=False) \
-            if secret is not None else {}
         if posters:
             out["qr_posters"] = posters
             out["qr_posters_note"] = ("printable staff join-QR SVG written "

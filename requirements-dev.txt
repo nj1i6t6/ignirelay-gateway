@@ -1,0 +1,19 @@
+# IgniRelay gateway — DEV / TEST-only dependencies.
+#
+# These are for running the test suite / gates on a developer or CI box. They
+# are NOT part of the production VPS runtime and MUST NOT be installed there.
+# Install the runtime first, then these on top:
+#     pip install -r requirements.txt
+#     pip install -r requirements-dev.txt
+-r requirements.txt
+
+# INDEPENDENT QR decoder (not segno) used only by tests/test_cloud_console.py to
+# prove the server/CLI-rendered join QR scans back to the exact IGNI1 payload
+# (E6 DoD "QR SVG 可由獨立 decoder 解出正確 IGNI1 payload"). pyzbar wraps the
+# native zbar library; Pillow rasterises the SVG-derived module matrix for it.
+# On a box with a zbar backend the QR gate runs NON-SKIPPED; where zbar is
+# absent the decode assertion self-skips (the portable payload-equality check
+# still runs). Not imported by any runtime code path. G13 test-dep deviation,
+# flagged in STATUS alongside segno.
+pyzbar==0.1.9
+Pillow==12.1.1

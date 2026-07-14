@@ -1,18 +1,24 @@
-"""E6 — cloud owner/staff console (cloud_api_v1.md §5/§6/§9/§10 + MASTER E6).
+"""E6 — cloud owner/staff console (cloud_api_v1.md §5/§6/§9/§10 + MASTER E6),
+including the E6-follow-up hardening.
 
 Covers the E6 role matrix and the E6-new server surfaces on the SAME cloud app:
   - member has no console (member_token is not a session → 401 everywhere);
   - staff: dashboard + roster read + export + SOS ack, but every mutation 403;
-  - owner: full config (name/policy/lifecycle/ecare/roster/staff-rotate/QR);
-  - archived field is owner read-only (staff 403);
+  - owner: full config (name/policy/lifecycle/ecare/roster/staff-rotate);
+  - archived field is FULLY read-only — owner may read/export, but every mutation
+    (field PATCH / roster PATCH / staff rotate / SOS ack) → 403 field_closed;
+    staff cannot even read (403);
   - per-field scoping (events + roster) — no cross-field residue;
   - SOS is never masked by peer_visibility on the read API (OD-11);
   - roster note is console-only (never in the member app-bundle);
-  - staff-token rotate invalidates the old token;
-  - E-CARE api_key: masked readback only, never full via a read path, never logged;
-  - member-qr.svg: owner-only, no-store, secret only in the QR bitmap, and an
-    INDEPENDENT decoder (pyzbar/zbar) recovers the exact IGNI1 payload from the
-    server's actual SVG output; a portable byte-identity check always runs.
+  - staff-token rotate invalidates the old token, and its HTTP response carries
+    neither a QR SVG nor the field secret;
+  - PATCH is atomic — a partially-invalid request writes nothing;
+  - E-CARE api_key: masked on every read/console/log surface, delivered in FULL
+    ONLY on the member app-bundle (§10.4), scoped per field, ETag covers it;
+  - the join QR is issued ONLY by the CLI at field-add / staff-token-rotate
+    (§4.1); an INDEPENDENT decoder (pyzbar/zbar) recovers the exact IGNI1 payload
+    from the CLI's actual SVG output; a portable byte-identity check always runs.
 
 TEST-ONLY: the corpus/ random field secrets and sample coordinates never ship.
 """
@@ -22,13 +28,13 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import secrets as _s
 import tempfile
 import unittest
 import urllib.parse
 from pathlib import Path
 
-from ignirelay_gateway import cloudstore, db, fieldqr, keys
-from ignirelay_gateway.config import GatewayConfig
+from ignirelay_gateway import cli, cloudstore, db, fieldqr, keys
 
 import _cloudhelp as H
 
@@ -57,8 +63,8 @@ def parse_igni1(payload: str):
 
 
 def _matrix_from_svg(svg: str):
-    """Reconstruct the QR module matrix from the SERVER's actual SVG output by
-    parsing the drawn path geometry (independent of segno's matrix API)."""
+    """Reconstruct the QR module matrix from the ACTUAL SVG output by parsing the
+    drawn path geometry (independent of segno's matrix API)."""
     n = int(re.search(r'd="M0 0h(\d+)v', svg).group(1))
     d = re.search(r'class="qrline"[^>]*d="([^"]+)"', svg).group(1)
     mat = [[0] * n for _ in range(n)]
@@ -79,8 +85,8 @@ def _matrix_from_svg(svg: str):
 
 
 def zbar_decode_svg(svg: str):
-    """Rasterize the server SVG (via the parsed matrix) and decode it with an
-    INDEPENDENT QR decoder (zbar). Returns the decoded string, or None."""
+    """Rasterize the SVG (via the parsed matrix) and decode it with an INDEPENDENT
+    QR decoder (zbar). Returns the decoded string, or None."""
     n, mat = _matrix_from_svg(svg)
     scale, border = 8, 4
     size = (n + 2 * border) * scale
@@ -138,13 +144,19 @@ class CloudConsoleTests(unittest.TestCase):
     def _staff(self):
         return H.sess(H.login(self.client, "staff1"))
 
+    def _archive(self, fid: str) -> None:
+        conn = db.connect(Path(self.cfg.db_path))
+        cloudstore.set_field_status(conn, fid, "active", H.now_ms())
+        cloudstore.set_field_status(conn, fid, "closed", H.now_ms())
+        cloudstore.set_field_status(conn, fid, "archived", H.now_ms())
+        conn.close()
+
     # ── member has no console ────────────────────────────────────────────────
     def test_member_has_no_console(self) -> None:
         _, _, _, mtok = H.join_member(self.client, self.fid, self.secret)
         hdr = {"Authorization": "Bearer " + mtok}
         for path in (f"/api/v1/fields/{self.fid}/events",
                      f"/api/v1/fields/{self.fid}/roster",
-                     f"/api/v1/fields/{self.fid}/member-qr.svg",
                      "/api/v1/auth/session"):
             self.assertEqual(self.client.get(path, headers=hdr).status_code, 401,
                              path)
@@ -152,27 +164,21 @@ class CloudConsoleTests(unittest.TestCase):
     # ── staff: dashboard yes, every management mutation 403 ──────────────────
     def test_staff_reads_but_cannot_manage(self) -> None:
         c = self._staff()
-        # allowed reads
         for path in ("/events", "/roster", "/export.csv"):
             self.assertEqual(self.client.get(
                 f"/api/v1/fields/{self.fid}{path}", cookies=c).status_code, 200, path)
-        # every mutation denied
         self.assertEqual(self.client.patch(f"/api/v1/fields/{self.fid}",
                          json={"peer_visibility": "staff_only"}, cookies=c).status_code, 403)
         self.assertEqual(self.client.patch(f"/api/v1/fields/{self.fid}",
                          json={"ecare_api_key": "x"}, cookies=c).status_code, 403)
-        self.assertEqual(self.client.get(f"/api/v1/fields/{self.fid}/member-qr.svg",
-                         cookies=c).status_code, 403)
         self.assertEqual(self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate",
                          cookies=c).status_code, 403)
-        # roster patch owner-only
         _, _, anon8, _ = H.join_member(self.client, self.fid, self.secret)
         self.assertEqual(self.client.patch(
             f"/api/v1/fields/{self.fid}/roster/{anon8}",
             json={"note": "x"}, cookies=c).status_code, 403)
 
     def test_staff_can_ack_sos(self) -> None:
-        # staff may ack (a real SOS from a joined member so it exists in /sos).
         priv, _, _, _ = H.join_member(self.client, self.fid, self.secret)
         raw = H.make_envelope(self.secret, event_type=1, priority=1,
                               payload=H.sos_payload(4), priv=priv)
@@ -198,15 +204,65 @@ class CloudConsoleTests(unittest.TestCase):
 
     # ── archived: owner read-only, staff 403 ─────────────────────────────────
     def test_archived_owner_only(self) -> None:
-        conn = db.connect(Path(self.cfg.db_path))
-        cloudstore.set_field_status(conn, self.fid, "active", H.now_ms())
-        cloudstore.set_field_status(conn, self.fid, "closed", H.now_ms())
-        cloudstore.set_field_status(conn, self.fid, "archived", H.now_ms())
-        conn.close()
+        self._archive(self.fid)
         self.assertEqual(self.client.get(f"/api/v1/fields/{self.fid}/events",
+                         cookies=self._owner()).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/v1/fields/{self.fid}/export.csv",
                          cookies=self._owner()).status_code, 200)
         self.assertEqual(self.client.get(f"/api/v1/fields/{self.fid}/events",
                          cookies=self._staff()).status_code, 403)
+
+    # ── archived is FULLY read-only: every owner mutation → 403 field_closed ──
+    def test_archived_owner_cannot_mutate_anything(self) -> None:
+        # join a member + record an SOS BEFORE archiving (so the ack target and
+        # roster row exist; the mutation gate must still refuse them).
+        priv, _, anon8, _ = H.join_member(self.client, self.fid, self.secret)
+        raw = H.make_envelope(self.secret, event_type=1, priority=1,
+                              payload=H.sos_payload(4), priv=priv)
+        self.client.post("/api/v1/ingest", json={"envelopes": [H.b64(raw)]})
+        eid = self.client.get(f"/api/v1/fields/{self.fid}/sos/active",
+                              cookies=self._owner()).json()["active"][0]["event_id"]
+        self._archive(self.fid)
+        c = self._owner()
+        cases = [
+            self.client.patch(f"/api/v1/fields/{self.fid}", json={"name": "x"}, cookies=c),
+            self.client.patch(f"/api/v1/fields/{self.fid}",
+                              json={"peer_visibility": "staff_only"}, cookies=c),
+            self.client.patch(f"/api/v1/fields/{self.fid}",
+                              json={"ecare_api_key": "x"}, cookies=c),
+            self.client.patch(f"/api/v1/fields/{self.fid}/roster/{anon8}",
+                              json={"note": "x"}, cookies=c),
+            self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate", cookies=c),
+            self.client.post(f"/api/v1/fields/{self.fid}/sos/{eid}/ack",
+                             json={}, cookies=c),
+        ]
+        for r in cases:
+            self.assertEqual(r.status_code, 403, r.request.url)
+            self.assertEqual(r.json()["error"], "field_closed", r.request.url)
+        # and nothing was written: name unchanged, no ack row.
+        meta = self.client.get(f"/api/v1/fields/{self.fid}", cookies=c).json()
+        self.assertNotEqual(meta["name"], "x")
+
+    # ── PATCH atomicity — a partially-invalid request writes NOTHING ─────────
+    def test_patch_is_atomic_on_partial_invalid(self) -> None:
+        c = self._owner()
+        orig = self.client.get(f"/api/v1/fields/{self.fid}", cookies=c).json()["name"]
+        # valid name + invalid ecare_base_url (not https) → 400; neither sticks.
+        r = self.client.patch(f"/api/v1/fields/{self.fid}",
+                              json={"name": "SHOULD-NOT-STICK",
+                                    "ecare_base_url": "http://insecure"}, cookies=c)
+        self.assertEqual(r.status_code, 400)
+        after = self.client.get(f"/api/v1/fields/{self.fid}", cookies=c).json()
+        self.assertEqual(after["name"], orig)
+        self.assertIsNone(after["ecare"]["base_url"])
+
+    def test_patch_invalid_name_does_not_apply_status(self) -> None:
+        c = self._owner()   # fid is active
+        r = self.client.patch(f"/api/v1/fields/{self.fid}",
+                              json={"status": "closed", "name": ""}, cookies=c)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.client.get(f"/api/v1/fields/{self.fid}", cookies=c)
+                         .json()["status"], "active")
 
     # ── per-field isolation (no cross-field residue) ─────────────────────────
     def test_events_and_roster_scoped_per_field(self) -> None:
@@ -230,7 +286,6 @@ class CloudConsoleTests(unittest.TestCase):
         raw = H.make_envelope(self.secret, event_type=1, priority=1,
                               payload=H.sos_payload(4), priv=priv)
         self.client.post("/api/v1/ingest", json={"envelopes": [H.b64(raw)]})
-        # staff_only visibility must NOT change the server read API.
         self.client.patch(f"/api/v1/fields/{self.fid}",
                           json={"peer_visibility": "staff_only"}, cookies=self._owner())
         for c in (self._owner(), self._staff()):
@@ -243,11 +298,9 @@ class CloudConsoleTests(unittest.TestCase):
         _, _, anon8, mtok = H.join_member(self.client, self.fid, self.secret)
         self.client.patch(f"/api/v1/fields/{self.fid}/roster/{anon8}",
                           json={"note": "王小明-3F"}, cookies=self._owner())
-        # visible in the console roster
         roster = self.client.get(f"/api/v1/fields/{self.fid}/roster",
                                  cookies=self._owner()).json()["roster"]
         self.assertTrue(any(r["note"] == "王小明-3F" for r in roster))
-        # NOT in the member app-bundle (no roster / no note on the downlink)
         bundle = self.client.get(f"/api/v1/fields/{self.fid}/app-bundle",
                                  headers={"Authorization": "Bearer " + mtok})
         self.assertNotIn("王小明-3F", bundle.text)
@@ -257,21 +310,16 @@ class CloudConsoleTests(unittest.TestCase):
         c = self._owner()
         tok1 = self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate",
                                 cookies=c).json()["staff_invite_token"]
-        # old token grants roster-staff
-        _, _, _, _ = H.join_member(self.client, self.fid, self.secret,
-                                   staff_token=tok1)
+        H.join_member(self.client, self.fid, self.secret, staff_token=tok1)
         tok2 = self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate",
                                 cookies=c).json()["staff_invite_token"]
         self.assertNotEqual(tok1, tok2)
-        # a fresh member presenting the OLD token → 403 staff_token_invalid
-        priv = None
-        import secrets as _s
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from ignirelay_gateway import cloud as _cloud
         priv = Ed25519PrivateKey.generate()
         pub = priv.public_key().public_bytes_raw()
         anon8 = _s.token_bytes(8)
         ts = H.now_ms()
-        from ignirelay_gateway import cloud as _cloud
         mac = _cloud.join_mac(self.secret, self.fid, anon8, pub, ts)
         r = self.client.post(f"/api/v1/fields/{self.fid}/join", json={
             "anon8": anon8.hex(), "author_pubkey": pub.hex(), "ts_ms": ts,
@@ -279,7 +327,23 @@ class CloudConsoleTests(unittest.TestCase):
         self.assertEqual(r.status_code, 403)
         self.assertEqual(r.json()["error"], "staff_token_invalid")
 
-    # ── E-CARE key: masked readback only, never full, never logged ───────────
+    # ── staff rotate response carries NO QR SVG and NO field secret ──────────
+    def test_rotate_response_has_no_qr_or_secret(self) -> None:
+        rot = self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate",
+                               cookies=self._owner())
+        j = rot.json()
+        self.assertIn("staff_invite_token", j)
+        self.assertNotIn("staff_qr_svg", j)         # §12.4 — no secret read-back
+        self.assertNotIn("<svg", rot.text)
+        b64s = base64.urlsafe_b64encode(self.secret).rstrip(b"=").decode()
+        self.assertNotIn(b64s, rot.text)
+
+    # ── there is NO HTTP member-qr endpoint (join secret has no read-back) ───
+    def test_no_member_qr_http_endpoint(self) -> None:
+        self.assertEqual(self.client.get(f"/api/v1/fields/{self.fid}/member-qr.svg",
+                         cookies=self._owner()).status_code, 404)
+
+    # ── E-CARE key: masked on every read/log surface, never full via console ─
     def test_ecare_key_masked_never_full_never_logged(self) -> None:
         c = self._owner()
         key = "SUPER-SECRET-ECARE-KEY-9f8e"
@@ -291,74 +355,95 @@ class CloudConsoleTests(unittest.TestCase):
         self.assertEqual(meta.json()["ecare"]["api_key_masked"], "…" + key[-4:])
         self.assertNotIn(key, meta.text)             # full key never in a read body
         self.assertNotIn(key, cap.text)              # full key never logged
-        # base_url is not a secret and is returned as-is
         self.assertEqual(meta.json()["ecare"]["base_url"], "https://ecare.example")
 
-    # ── member-qr.svg: owner-only, no-store, independent decode ──────────────
-    def test_member_qr_owner_only_and_no_store(self) -> None:
-        r = self.client.get(f"/api/v1/fields/{self.fid}/member-qr.svg",
-                            cookies=self._owner())
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.headers["content-type"].startswith("image/svg+xml"))
-        self.assertEqual(r.headers.get("cache-control"), "no-store")
-        self.assertEqual(self.client.get(f"/api/v1/fields/{self.fid}/member-qr.svg",
-                         cookies=self._staff()).status_code, 403)
+    # ── E-CARE full delivery ONLY on the member app-bundle (§10.4), per field ─
+    def test_ecare_full_only_in_app_bundle(self) -> None:
+        c = self._owner()
+        key = "SUPER-SECRET-ECARE-KEY-9f8e"
+        base = "https://ecare.example"
+        self.client.patch(f"/api/v1/fields/{self.fid}",
+                          json={"ecare_base_url": base, "ecare_api_key": key}, cookies=c)
+        _, _, _, mtok = H.join_member(self.client, self.fid, self.secret)
+        hdr = {"Authorization": "Bearer " + mtok}
+        b1 = self.client.get(f"/api/v1/fields/{self.fid}/app-bundle", headers=hdr)
+        self.assertEqual(b1.status_code, 200)
+        self.assertEqual(b1.json()["ecare"], {"base_url": base, "api_key": key})
+        etag1 = b1.headers["etag"]
+        # console GET stays masked (never the full key)
+        self.assertNotIn(key, self.client.get(f"/api/v1/fields/{self.fid}",
+                                               cookies=c).text)
+        # a member of a DIFFERENT field cannot obtain this key
+        _, _, _, mtok2 = H.join_member(self.client, self.fid2, self.secret2)
+        b2 = self.client.get(f"/api/v1/fields/{self.fid2}/app-bundle",
+                             headers={"Authorization": "Bearer " + mtok2})
+        self.assertEqual(b2.json()["ecare"], {"base_url": None, "api_key": None})
+        # ETag covers the E-CARE setting — changing the key rotates it.
+        self.client.patch(f"/api/v1/fields/{self.fid}",
+                          json={"ecare_api_key": key + "X"}, cookies=c)
+        b3 = self.client.get(f"/api/v1/fields/{self.fid}/app-bundle", headers=hdr)
+        self.assertNotEqual(b3.headers["etag"], etag1)
 
-    def test_member_qr_requires_public_base_url(self) -> None:
-        self.cfg.public_base_url = ""
-        self.assertEqual(self.client.get(f"/api/v1/fields/{self.fid}/member-qr.svg",
-                         cookies=self._owner()).status_code, 409)
+    def test_archived_member_bundle_403(self) -> None:
+        _, _, _, mtok = H.join_member(self.client, self.fid, self.secret)
+        self._archive(self.fid)
+        r = self.client.get(f"/api/v1/fields/{self.fid}/app-bundle",
+                            headers={"Authorization": "Bearer " + mtok})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["error"], "field_closed")
 
-    def test_member_qr_encodes_exact_payload_and_hides_secret(self) -> None:
-        svg = self.client.get(f"/api/v1/fields/{self.fid}/member-qr.svg",
-                              cookies=self._owner()).text
-        field = self.client.get(f"/api/v1/fields/{self.fid}",
-                                cookies=self._owner()).json()
-        expected = fieldqr.member_qr_payload(self.secret, field["name"], BASE_URL)
-        # (a) portable: the SVG is byte-identical to a fresh render of the
-        #     independently-reconstructed expected payload.
-        self.assertEqual(svg, fieldqr.render_qr_svg(expected))
+
+class CliQrIssuanceTests(unittest.TestCase):
+    """The join QR is a ONE-TIME issuance artefact rendered by the CLI at
+    field-add / staff-token-rotate (§4.1) — never by an HTTP read path. It must
+    be independently scannable back to the exact IGNI1 payload."""
+
+    def test_cli_issues_decodable_member_and_staff_qr(self) -> None:
+        secret = _s.token_bytes(32)
+        fid = keys.derive_field_id(secret).hex()
+        name = "災區 A"
+        staff = "STAFF-TOKEN-abcd"
+        with tempfile.TemporaryDirectory() as d:
+            posters = cli._issue_qr_posters(d, fid, name, secret, BASE_URL,
+                                            staff_plain=staff, member=True)
+            self.assertIn("member", posters)
+            self.assertIn("staff", posters)
+            m_svg = Path(posters["member"]).read_text(encoding="utf-8")
+            s_svg = Path(posters["staff"]).read_text(encoding="utf-8")
+        # (a) portable: byte-identical to a fresh render of the independently
+        #     reconstructed expected payload.
+        self.assertEqual(m_svg, fieldqr.render_qr_svg(
+            fieldqr.member_qr_payload(secret, name, BASE_URL)))
         # the raw secret NEVER appears as text in the SVG (only in the bitmap).
-        b64s = base64.urlsafe_b64encode(self.secret).rstrip(b"=").decode()
-        self.assertNotIn(b64s, svg)
-        # (b) independent decoder (zbar) recovers the exact IGNI1 payload from the
-        #     server's actual SVG output, and it parses back to this field.
+        b64s = base64.urlsafe_b64encode(secret).rstrip(b"=").decode()
+        self.assertNotIn(b64s, m_svg)
+        self.assertNotIn(b64s, s_svg)
+        # (b) INDEPENDENT decoder (zbar) recovers the exact IGNI1 payloads.
         if not _HAVE_ZBAR:
             self.skipTest("zbar backend unavailable; portable check (a) still ran")
-        decoded = zbar_decode_svg(svg)
-        self.assertEqual(decoded, expected)
-        secret, name, base, staff = parse_igni1(decoded)
-        self.assertEqual(secret, self.secret)
-        self.assertEqual(base, BASE_URL)
-        self.assertIsNone(staff)
+        self.assertEqual(zbar_decode_svg(m_svg),
+                         fieldqr.member_qr_payload(secret, name, BASE_URL))
+        dec_secret, dec_name, dec_base, dec_staff = parse_igni1(zbar_decode_svg(s_svg))
+        self.assertEqual(dec_secret, secret)
+        self.assertEqual(dec_name, name)
+        self.assertEqual(dec_base, BASE_URL)
+        self.assertEqual(dec_staff, staff)
 
-    def test_staff_qr_additive_on_rotate_and_decodes(self) -> None:
-        rot = self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate",
-                               cookies=self._owner()).json()
-        self.assertIn("staff_qr_svg", rot)           # additive key when base set
-        field = self.client.get(f"/api/v1/fields/{self.fid}",
-                                cookies=self._owner()).json()
-        expected = fieldqr.staff_qr_payload(self.secret, field["name"], BASE_URL,
-                                            rot["staff_invite_token"])
-        self.assertEqual(rot["staff_qr_svg"], fieldqr.render_qr_svg(expected))
-        if not _HAVE_ZBAR:
-            self.skipTest("zbar backend unavailable; portable check still ran")
-        decoded = zbar_decode_svg(rot["staff_qr_svg"])
-        self.assertEqual(decoded, expected)
-        _, _, _, staff = parse_igni1(decoded)
-        self.assertEqual(staff, rot["staff_invite_token"])
-
-    def test_staff_qr_omitted_without_public_base_url(self) -> None:
-        self.cfg.public_base_url = ""
-        rot = self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate",
-                               cookies=self._owner()).json()
-        self.assertIn("staff_invite_token", rot)     # rotate still succeeds
-        self.assertNotIn("staff_qr_svg", rot)        # QR omitted (seg4 needs seg3)
+    def test_cli_no_poster_without_https_base(self) -> None:
+        secret = _s.token_bytes(32)
+        fid = keys.derive_field_id(secret).hex()
+        with tempfile.TemporaryDirectory() as d:
+            # no base → nothing written; http:// base → nothing written.
+            self.assertEqual(
+                cli._issue_qr_posters(d, fid, "X", secret, "", staff_plain="t"), {})
+            self.assertEqual(
+                cli._issue_qr_posters(d, fid, "X", secret, "http://x",
+                                      staff_plain="t"), {})
 
 
 class CloudWebappShellTests(unittest.TestCase):
-    """The SINGLE webapp shell now carries the cloud console markup, still on
-    one fetch() path, without dropping the LAN wiring (no fork)."""
+    """The SINGLE webapp shell carries the cloud console markup, still on one
+    fetch() path, without dropping the LAN wiring (no fork)."""
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.client, *_ = H.build(Path(self._tmp.name))
@@ -370,8 +455,11 @@ class CloudWebappShellTests(unittest.TestCase):
     def test_cloud_shell_markers_present(self) -> None:
         html = self.client.get("/").text
         for marker in ('id="cloud-login"', 'id="field-switch"', 'id="panel-manage"',
-                       'id="panel-map"', 'id="qr-print"', 'data-panel="manage"'):
+                       'id="panel-map"', 'data-panel="manage"', 'id="mg-archived-banner"'):
             self.assertIn(marker, html, marker)
+        # NO web QR overlay — the join secret has no read-back (§12.4).
+        self.assertNotIn('id="qr-print"', html)
+        self.assertNotIn("member-qr.svg", html)
         # LAN shell still intact (single source, no fork)
         for marker in ('id="panel-sos"', 'id="login"', 'id="detail"'):
             self.assertIn(marker, html, marker)
@@ -382,6 +470,18 @@ class CloudWebappShellTests(unittest.TestCase):
         self.assertEqual(js.count("await fetch("), 1)
         self.assertIn("async function apiGet", js)
         self.assertIn("ig_admin_token", js)          # LAN token path kept
+        # the console never calls a QR read-back endpoint.
+        self.assertNotIn("member-qr.svg", js)
+        self.assertNotIn("staff_qr_svg", js)
+
+    def test_field_switch_has_epoch_guard(self) -> None:
+        js = self.client.get("/app.js").text
+        self.assertIn("fieldEpoch", js)
+        self.assertIn("guardStale", js)
+        # switch + logout + 401 each bump the epoch (≥3 sites).
+        self.assertGreaterEqual(js.count("fieldEpoch++"), 3)
+        # the poll discards a stale field response before rendering.
+        self.assertIn("if (guardStale(g)) return", js)
 
 
 if __name__ == "__main__":

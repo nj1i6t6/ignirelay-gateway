@@ -22,7 +22,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import apistore, cloud_ingest, cloudauth, cloudstore, db, fieldqr, keys
+from . import apistore, cloud_ingest, cloudauth, cloudstore, db, keys
 from .api import (ApiError, IgniJSONResponse, _error_response, _now_ms,
                   _parse_int, _STATUS_CODE_TO_ERROR)
 from .cloud_ingest import FieldVerifier
@@ -104,9 +104,14 @@ def _require_session(request: Request, conn) -> str:
 
 
 def _require_field_role(request: Request, conn, fid: str,
-                        owner_only: bool = False) -> tuple[str, str, dict]:
+                        owner_only: bool = False,
+                        mutation: bool = False) -> tuple[str, str, dict]:
     """Session + a binding for {fid}. Returns (username, role, field_row).
-    Enforces §4 (archived → owner-only) and owner_only endpoints."""
+    Enforces §4: archived is owner-only for READS, and (per the §4 status matrix,
+    line "archived … any mutating field endpoint → 403") archived is fully
+    read-only — a `mutation=True` endpoint on an archived field is refused even
+    for the owner with `403 field_closed`. `owner_only` gates owner-only
+    endpoints."""
     if not _FID_RE.match(fid):
         raise ApiError(404, "not_found")
     field = cloudstore.get_field(conn, fid)
@@ -118,8 +123,11 @@ def _require_field_role(request: Request, conn, fid: str,
         raise ApiError(403, "forbidden")
     if owner_only and role != "owner":
         raise ApiError(403, "forbidden")
-    if field["status"] == "archived" and role != "owner":
-        raise ApiError(403, "forbidden")   # §4: archived is owner-only
+    if field["status"] == "archived":
+        if role != "owner":
+            raise ApiError(403, "forbidden")       # §4: archived read is owner-only
+        if mutation:
+            raise ApiError(403, "field_closed")    # §4: archived is terminal read-only
     return user, role, field
 
 
@@ -400,65 +408,56 @@ def _register_routes(app: FastAPI) -> None:
         body = await _json_object(request)
         conn = _open_db(request)
         try:
-            _require_field_role(request, conn, fid, owner_only=True)
+            # `mutation=True`: archived fields are read-only (403 field_closed).
+            _, _, field = _require_field_role(request, conn, fid,
+                                              owner_only=True, mutation=True)
+            # ── validate the WHOLE request first — NO writes yet, so a later
+            #    invalid field cannot leave an earlier one partially applied. ──
+            updates: dict = {}
             if "status" in body:
                 new = body["status"]
                 if new not in cloudstore.VALID_STATUSES:
                     raise ApiError(400, "bad_request", "invalid status")
-                err = cloudstore.set_field_status(conn, fid, new, _now_ms())
-                if err == "invalid_transition":
+                if cloudstore.status_transition_error(field["status"], new):
                     raise ApiError(409, "invalid_transition")
-                if err == "not_found":
-                    raise ApiError(404, "not_found")
+                if new != field["status"]:
+                    updates["status"] = new
+                    updates["status_now_ms"] = _now_ms()
             if "peer_visibility" in body:
                 pv = body["peer_visibility"]
                 if pv not in ("all", "staff_only"):
                     raise ApiError(400, "bad_request", "invalid peer_visibility")
-                cloudstore.set_peer_visibility(conn, fid, pv)
+                updates["peer_visibility"] = pv
             if "name" in body:
                 name = body["name"]
                 if not isinstance(name, str) or not (1 <= len(name) <= 80):
                     raise ApiError(400, "bad_request", "name 1..80 chars")
-                cloudstore.set_field_name(conn, fid, name)
+                updates["name"] = name
             if "ecare_base_url" in body:
                 url = body["ecare_base_url"]
                 if url is not None and (not isinstance(url, str)
                                         or not url.startswith("https://")):
                     raise ApiError(400, "bad_request",
                                    "ecare_base_url must be https:// or null")
-                cloudstore.set_ecare(conn, fid, base_url=url, set_base=True)
+                updates["ecare_base_url"] = url
             if "ecare_api_key" in body:
                 key = body["ecare_api_key"]
                 if key is not None and (not isinstance(key, str) or len(key) > 256):
                     raise ApiError(400, "bad_request",
                                    "ecare_api_key must be a string <= 256 or null")
-                cloudstore.set_ecare(conn, fid, api_key=key, set_key=True)
+                updates["ecare_api_key"] = key
+            # ── everything is valid → apply as ONE atomic transaction. ──
+            cloudstore.apply_field_patch(conn, fid, **updates)
             field = cloudstore.get_field(conn, fid)
         finally:
             conn.close()
         return _field_meta_obj(fid, field)
 
-    # ── member QR poster (session, owner only; §4.1 join code, server-side SVG) ─
-    @app.get("/api/v1/fields/{fid}/member-qr.svg")
-    async def member_qr(fid: str, request: Request):  # noqa: ANN202
-        cfg: GatewayConfig = request.app.state.config
-        conn = _open_db(request)
-        try:
-            _require_field_role(request, conn, fid, owner_only=True)
-            field = cloudstore.get_field(conn, fid)
-        finally:
-            conn.close()
-        base = _public_base_url(cfg)
-        secret = _field_secret(cfg, fid)
-        if secret is None:
-            raise ApiError(409, "field_secret_unavailable",
-                           "field secret not present in server config")
-        svg = fieldqr.render_qr_svg(
-            fieldqr.member_qr_payload(secret, field["name"], base))
-        # The secret rides ONLY the QR bitmap (never a header/body-as-text/log/
-        # URL). no-store keeps it out of any cache (§12.4 join-distribution).
-        return Response(content=svg, media_type="image/svg+xml",
-                        headers={"Cache-Control": "no-store"})
+    # NOTE: there is deliberately NO HTTP endpoint that renders a field's join
+    # QR. §12.4 is explicit — `field_join_secret` has "no read-back endpoint at
+    # all". The join QR (which embeds that secret) is a one-time issuance
+    # artefact printed by the CLI at `field-add` / `staff-token-rotate` (§4.1);
+    # the console only shows issuance *status*, never the secret/token.
 
     # ── read twins (session, owner/staff; scoped to {fid}) ────────────────────
     @app.get("/api/v1/fields/{fid}/events")
@@ -508,7 +507,8 @@ def _register_routes(app: FastAPI) -> None:
         note = await _ack_note(request)
         conn = _open_db(request)
         try:
-            _require_field_role(request, conn, fid)
+            # ack writes an sos_ack row → a mutation (archived ⇒ 403 field_closed).
+            _require_field_role(request, conn, fid, mutation=True)
             if not cloudstore.sos_event_exists(conn, fid, event_id):
                 raise ApiError(404, "not_found")
             ack_id, acked_at = cloudstore.insert_sos_ack(conn, fid, event_id, note)
@@ -600,7 +600,7 @@ def _register_routes(app: FastAPI) -> None:
             raise ApiError(400, "bad_request", "note <= 200 chars")
         conn = _open_db(request)
         try:
-            _require_field_role(request, conn, fid, owner_only=True)
+            _require_field_role(request, conn, fid, owner_only=True, mutation=True)
             ok = cloudstore.update_roster_entry(conn, fid, anon8, role, note,
                                                 set_note)
         finally:
@@ -611,28 +611,20 @@ def _register_routes(app: FastAPI) -> None:
 
     @app.post("/api/v1/fields/{fid}/staff-token/rotate")
     async def rotate_staff_token(fid: str, request: Request):  # noqa: ANN202
-        cfg: GatewayConfig = request.app.state.config
         conn = _open_db(request)
         try:
-            _require_field_role(request, conn, fid, owner_only=True)
-            field = cloudstore.get_field(conn, fid)
+            _require_field_role(request, conn, fid, owner_only=True, mutation=True)
             plain, digest = cloudauth.new_token()
             now = _now_ms()
             cloudstore.set_staff_token(conn, fid, digest, now)
         finally:
             conn.close()
-        out = {"staff_invite_token": plain, "rotated_ms": now}
-        # The staff QR embeds the just-generated token — it can only be rendered
-        # NOW, while the plaintext exists (only the digest is stored). Additive
-        # key (§13.2): the staff invite QR poster, rendered server-side. Requires
-        # a configured public https base (seg4 needs seg3); omitted otherwise so
-        # the rotate still succeeds and returns the plaintext token.
-        base = cfg.public_base_url
-        secret = _field_secret(cfg, fid)
-        if base.startswith("https://") and secret is not None:
-            out["staff_qr_svg"] = fieldqr.render_qr_svg(
-                fieldqr.staff_qr_payload(secret, field["name"], base, plain))
-        return out
+        # Response carries the plaintext token ONCE (the console shows only its
+        # masked tail). It does NOT embed a QR SVG: a QR would re-materialise the
+        # field secret over an HTTP read path (§12.4 — the join secret has no
+        # read-back). The printable staff QR is issued by the CLI
+        # `staff-token-rotate --qr-out` at rotation time (§4.1).
+        return {"staff_invite_token": plain, "rotated_ms": now}
 
     # ── app-bundle downlink (member_token; §10.4) ────────────────────────────
     @app.get("/api/v1/fields/{fid}/app-bundle")
@@ -654,8 +646,12 @@ def _register_routes(app: FastAPI) -> None:
             "map": None,
             "calibration": None,
             "admin_broadcasts": broadcasts,
-            # ecare config lands in EC-*; nullable ⇒ the App hides AI-chat (EC-1).
-            "ecare": {"base_url": None, "api_key": None},
+            # §10.4: the app-bundle is the ONE authorized full-key delivery path
+            # (the App is the intended holder; over TLS, to an authenticated
+            # member only). Every console/GET/log surface stays masked (§12.4).
+            # `null` (either value) ⇒ the App hides the AI-chat entry (EC-1). The
+            # values ride the ETag stable content below, so a rotation → new ETag.
+            "ecare": cloudstore.ecare_full(field),
             "min_poll_interval_s": 60,
             "now_ms": now,
         }
@@ -741,17 +737,6 @@ def _field_meta_obj(fid: str, field: dict) -> dict:
             "status_changed_ms": field["status_changed_ms"],
             "map": None, "calibration": None,
             "ecare": cloudstore.ecare_view(field)}
-
-
-def _public_base_url(cfg: GatewayConfig) -> str:
-    """This server's public https base for QR payloads, or 409 when unset/not
-    https (honest: the operator must configure `public_base_url` before the
-    console can render join QRs)."""
-    base = cfg.public_base_url
-    if not base.startswith("https://"):
-        raise ApiError(409, "no_public_base_url",
-                       "set public_base_url (https://) in cloud config")
-    return base
 
 
 async def _json_object(request: Request) -> dict:

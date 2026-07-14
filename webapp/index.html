@@ -157,6 +157,7 @@
 
   <!-- ── 管理（雲端後台；owner 全權、staff 名冊唯讀）─────────────────────── -->
   <section class="panel cloud-only" id="panel-manage">
+    <div class="empty" id="mg-archived-banner" hidden>此場域已封存：唯讀，僅供檢視與匯出，不可再修改。</div>
     <div class="card">
       <h2>場域資訊</h2>
       <div class="detail-grid">
@@ -207,13 +208,15 @@
 
     <div class="card owner-only" id="mg-invite-card">
       <h2>邀請 QR 海報</h2>
-      <p class="sub">QR 由伺服器端產生，內含場域邀請碼；請列印張貼供成員以烽傳 App 掃描加入。
-        邀請碼只在 QR 圖形內，畫面不顯示明碼。</p>
+      <p class="sub">邀請 QR 內含場域邀請碼。為保護邀請碼，可列印海報<strong>只在「建立場域 /
+        輪換 staff token」的當下</strong>由伺服器 CLI 產生（<code>--qr-out</code>）；
+        本後台不提供事後重新產生或明碼回讀。</p>
       <div class="btn-row">
-        <button class="btn primary" id="btn-member-qr" type="button">成員 QR 海報</button>
-        <button class="btn" id="btn-staff-rotate" type="button">輪換 staff token 並產生 QR</button>
+        <button class="btn" id="btn-staff-rotate" type="button">輪換 staff token</button>
       </div>
       <div class="sub" id="mg-staff-note"></div>
+      <p class="sub">列印海報：於伺服器執行 <code>field-add</code> 或
+        <code>staff-token-rotate --qr-out &lt;目錄&gt;</code> 取得可列印 SVG。</p>
     </div>
 
     <div class="card owner-only" id="mg-ecare-card">
@@ -236,8 +239,7 @@
   <section class="panel cloud-only" id="panel-map">
     <div class="card">
       <h2>場域地圖</h2>
-      <div class="empty" id="map-empty">此場域尚未設定自訂地圖。
-        地圖上傳、校準與人員/節點/SOS 疊加將於 E7 提供。</div>
+      <div class="empty" id="map-empty">此場域尚未設定自訂地圖。</div>
       <div id="map-mount" hidden></div>
     </div>
   </section>
@@ -290,24 +292,8 @@
   </form>
 </div>
 
-<!-- ── QR 海報列印 overlay（server-side SVG；no-store；明碼不入 DOM）──────── -->
-<div class="overlay" id="qr-print" hidden>
-  <div class="dialog">
-    <div class="dialog-head">
-      <h2 id="qr-title">邀請 QR</h2>
-      <span class="spacer"></span>
-      <button class="btn" id="qr-close" type="button">關閉</button>
-    </div>
-    <div class="qr-poster" id="qr-poster">
-      <div class="qr-caption" id="qr-caption">烽傳 IgniRelay 場域</div>
-      <div class="qr-wrap" id="qr-svg"></div>
-      <div class="qr-hint" id="qr-hint">用烽傳 App 掃描以加入場域</div>
-    </div>
-    <div class="dialog-actions">
-      <button class="btn primary" id="qr-do-print" type="button">列印</button>
-    </div>
-  </div>
-</div>
+<!-- Join-QR posters are issued ONLY by the CLI at field-add / staff-token-rotate
+     (§4.1); the join secret has no HTTP read-back (§12.4). No web QR overlay. -->
 
 <script src="app.js"></script>
 </body>

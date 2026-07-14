@@ -88,12 +88,14 @@ class GatewayConfig:
     gateway_sync_token: str = ""
     cloud_sync_batch_size: int = DEFAULT_CLOUD_SYNC_BATCH_SIZE
     cloud_sync_interval_s: float = DEFAULT_CLOUD_SYNC_INTERVAL_S
-    # E6 cloud console. This server's OWN public https base URL, used only to
-    # build the member/staff join QR payloads (cloud_api_v1.md §4.1 seg3 — the
-    # `https://` cloud base the App POSTs its join to). Additive; empty = the
-    # QR endpoints report `no_public_base_url` (honest — the operator must set
-    # it). NOT a secret. Distinct from `cloud_base_url` (that is the UPSTREAM
-    # cloud an on-site LAN gateway pushes to via E5).
+    # E6 cloud console. This server's OWN public https base URL, used only as the
+    # default seg3 (`https://` cloud base the App POSTs its join to) when the CLI
+    # `field-add` / `staff-token-rotate` issues a printable join-QR poster
+    # (cloud_api_v1.md §4.1). Additive; empty = the operator passes `--base-url`
+    # explicitly, else no QR poster is written. NOT a secret. Distinct from
+    # `cloud_base_url` (that is the UPSTREAM cloud an on-site LAN gateway pushes
+    # to via E5). There is no HTTP QR endpoint — the join secret has no read-back
+    # (§12.4).
     public_base_url: str = ""
 
     # -- (de)serialization -----------------------------------------------------

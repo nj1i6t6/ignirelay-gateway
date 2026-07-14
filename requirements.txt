@@ -34,11 +34,6 @@ cryptography==47.0.0
 # Python 3.14.1 (pure-Python wheel, no ABI concern).
 segno==1.6.6
 
-# E6 TEST-ONLY — an INDEPENDENT QR decoder (not segno) used only by
-# tests/test_cloud_console.py to prove the rendered QR scans back to the exact
-# IGNI1 payload (E6 DoD "QR SVG 可由獨立 decoder 解出正確 IGNI1 payload"). The
-# Windows wheel bundles the zbar native lib; on platforms without a zbar backend
-# the decode assertion self-skips (the test still runs its portable payload-
-# equality check). Not imported by any runtime code path. G13 test-dep deviation,
-# flagged in STATUS alongside segno.
-pyzbar==0.1.9
+# NOTE: the INDEPENDENT QR decoder used to prove the rendered QR scans back to
+# the exact IGNI1 payload (pyzbar + Pillow) is a TEST-ONLY dependency and lives
+# in requirements-dev.txt — it MUST NOT be installed on the production VPS.

@@ -9,11 +9,12 @@ identical** codes. The format is the frozen A7 codec
          [:<urlencode(cloud_base_url)>[:<urlencode(staff_invite_token)>]]
 
 The secret rides the QR itself — that is the whole point of a join code (the
-member scans it to obtain the field secret and join). The console never renders
-the secret as text/URL/localStorage; the SVG bitmap is the only place it
-appears, exactly like the paper poster the operator would otherwise print from
-the `field-add` terminal output (cloud_api_v1.md §4.1). The QR endpoint is
-owner-only + `Cache-Control: no-store` (cloud.py).
+member scans it to obtain the field secret and join). The QR is a ONE-TIME
+issuance artefact: it is rendered only by the CLI at `field-add` /
+`staff-token-rotate` (`--qr-out`, mode-600 poster files), never by any HTTP
+read path. §12.4 is explicit that `field_join_secret` has "no read-back
+endpoint at all"; the web console shows issuance *status* only, never the
+secret/token as text/URL/localStorage/DOM.
 
 QR rendering uses **segno** (pure-Python, zero-dependency, native SVG output) —
 MASTER_EXECUTION_PLAN 附錄 F addition for E6 (documented deviation; the plan

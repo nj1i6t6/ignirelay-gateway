@@ -138,35 +138,9 @@ def set_field_status(conn: sqlite3.Connection, field_id_hex: str, new: str,
     return None
 
 
-def set_peer_visibility(conn: sqlite3.Connection, field_id_hex: str,
-                        value: str) -> None:
-    conn.execute("UPDATE fields SET peer_visibility = ? WHERE field_id_hex = ?",
-                 (value, field_id_hex))
-    conn.commit()
-
-
-def set_field_name(conn: sqlite3.Connection, field_id_hex: str,
-                   name: str) -> None:
-    conn.execute("UPDATE fields SET name = ? WHERE field_id_hex = ?",
-                 (name, field_id_hex))
-    conn.commit()
-
-
-def set_ecare(conn: sqlite3.Connection, field_id_hex: str, *,
-              base_url: Optional[str] = None, set_base: bool = False,
-              api_key: Optional[str] = None, set_key: bool = False) -> None:
-    """Update the nullable per-field E-CARE settings (§9.1). Each value is only
-    written when its `set_*` flag is True, so a PATCH may change one without
-    clearing the other. `None` clears. The api_key is stored as given (a field
-    tenant credential, not a system secret — §10.4 rationale); it is NEVER
-    returned in full by any read path (see `ecare_view`, §12.4)."""
-    if set_base:
-        conn.execute("UPDATE fields SET ecare_base_url = ? WHERE field_id_hex = ?",
-                     (base_url, field_id_hex))
-    if set_key:
-        conn.execute("UPDATE fields SET ecare_api_key = ? WHERE field_id_hex = ?",
-                     (api_key, field_id_hex))
-    conn.commit()
+# NOTE: field name / peer_visibility / status / E-CARE mutations all go through
+# `apply_field_patch` below (single atomic transaction). `set_field_status`
+# remains as a standalone helper for the CLI `field-set-status` and test setup.
 
 
 def _field_col(field_row: dict, col: str) -> Optional[str]:
@@ -189,6 +163,61 @@ def ecare_view(field_row: dict) -> dict:
     a secret) + api_key_masked (last-4 only). Unset ⇒ both None."""
     return {"base_url": _field_col(field_row, "ecare_base_url"),
             "api_key_masked": mask_api_key(_field_col(field_row, "ecare_api_key"))}
+
+
+def ecare_full(field_row: dict) -> dict:
+    """The FULL `ecare` block for the app-bundle (§10.4) — the single deliberate
+    exception to §12.4 masking: base_url + full api_key as stored. Delivered ONLY
+    on the authenticated member app-bundle path (cloud.py `app_bundle`); every
+    console/GET/log surface uses `ecare_view` (masked). Unset ⇒ both None."""
+    return {"base_url": _field_col(field_row, "ecare_base_url"),
+            "api_key": _field_col(field_row, "ecare_api_key")}
+
+
+def status_transition_error(current: str, new: str) -> Optional[str]:
+    """Validate a §4 status transition WITHOUT writing (for the atomic PATCH
+    pre-check). None ⇒ legal (incl. a no-op `new == current`); otherwise the
+    error code 'invalid_transition'."""
+    if new == current:
+        return None
+    if (current, new) not in _LEGAL_TRANSITIONS:
+        return "invalid_transition"
+    return None
+
+
+# Sentinel for apply_field_patch: distinguishes "column omitted" from "set None".
+_UNSET = object()
+
+
+def apply_field_patch(conn: sqlite3.Connection, field_id_hex: str, *,
+                      name=_UNSET, peer_visibility=_UNSET, status=_UNSET,
+                      status_now_ms: Optional[int] = None,
+                      ecare_base_url=_UNSET, ecare_api_key=_UNSET) -> None:
+    """Apply a field PATCH ATOMICALLY: every supplied column is written in a
+    SINGLE UPDATE + one commit, so a request is all-or-nothing. Callers MUST have
+    validated each value AND the status transition first (cloud.py `patch_field`)
+    — this function does no validation. Omitted columns (`_UNSET`) are untouched;
+    passing `None` clears a nullable E-CARE column. When `status` is supplied,
+    `status_changed_ms` is set from `status_now_ms`."""
+    sets: list[str] = []
+    params: list = []
+    if name is not _UNSET:
+        sets.append("name = ?"); params.append(name)
+    if peer_visibility is not _UNSET:
+        sets.append("peer_visibility = ?"); params.append(peer_visibility)
+    if status is not _UNSET:
+        sets.append("status = ?"); params.append(status)
+        sets.append("status_changed_ms = ?"); params.append(status_now_ms)
+    if ecare_base_url is not _UNSET:
+        sets.append("ecare_base_url = ?"); params.append(ecare_base_url)
+    if ecare_api_key is not _UNSET:
+        sets.append("ecare_api_key = ?"); params.append(ecare_api_key)
+    if not sets:
+        return
+    params.append(field_id_hex)
+    conn.execute("UPDATE fields SET " + ", ".join(sets)
+                 + " WHERE field_id_hex = ?", params)
+    conn.commit()
 
 
 # ── accounts / bindings / sessions ───────────────────────────────────────────

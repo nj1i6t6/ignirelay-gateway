@@ -23,6 +23,7 @@ import base64
 import getpass
 import json
 import logging
+import os
 import secrets
 import signal
 import threading
@@ -137,6 +138,48 @@ def _cloud_command(args, config_path: Path) -> int:
         conn.close()
 
 
+def _cfg_field_secret(cfg, fid: str):
+    """The 32-byte field secret for `fid` from the config store, or None."""
+    for b64 in cfg.field_secrets_b64:
+        s = base64.b64decode(b64)
+        if keys.derive_field_id(s).hex() == fid:
+            return s
+    return None
+
+
+def _write_svg_600(path: Path, svg: str) -> None:
+    path.write_text(svg, encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)             # best-effort (no-op on some platforms)
+    except OSError:
+        pass
+
+
+def _issue_qr_posters(qr_out, fid: str, name: str, secret, base_url: str, *,
+                      staff_plain=None, member: bool = True) -> dict:
+    """Write printable join-QR SVG posters ONCE, at field-add / staff-token
+    rotation (§4.1). The secret rides only the QR bitmap; files are mode-600.
+    This is the ONLY place a join QR is materialised — there is no later web/CLI
+    read-back (§12.4). No-op (returns {}) when `qr_out` is unset or `base_url` is
+    not an `https://` base (seg3 is required for a scannable code)."""
+    if not qr_out or not base_url or not base_url.startswith("https://"):
+        return {}
+    out_dir = Path(qr_out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: dict = {}
+    if member:
+        p = out_dir / f"member-invite-{fid}.svg"
+        _write_svg_600(p, fieldqr.render_qr_svg(
+            fieldqr.member_qr_payload(secret, name, base_url)))
+        written["member"] = str(p)
+    if staff_plain is not None:
+        p = out_dir / f"staff-invite-{fid}.svg"
+        _write_svg_600(p, fieldqr.render_qr_svg(
+            fieldqr.staff_qr_payload(secret, name, base_url, staff_plain)))
+        written["staff"] = str(p)
+    return written
+
+
 def _cloud_dispatch(args, config_path: Path, cfg, conn, now: int) -> int:
     if args.command == "field-add":
         secret = secrets.token_bytes(32)
@@ -157,12 +200,20 @@ def _cloud_dispatch(args, config_path: Path, cfg, conn, now: int) -> int:
                     "The 32-byte field secret was appended to the config "
                     "(field_secrets_b64), permission 600, never committed.",
         }
-        if args.base_url:
-            # Shared IGNI1 builder — byte-identical to the E6 console QR (fieldqr).
-            out["member_qr"] = fieldqr.member_qr_payload(
-                secret, args.name, args.base_url)
+        base_url = getattr(args, "base_url", None) or cfg.public_base_url
+        if base_url:
+            # Shared IGNI1 builder — byte-identical to fieldqr (the QR SVG below).
+            out["member_qr"] = fieldqr.member_qr_payload(secret, args.name, base_url)
             out["staff_qr"] = fieldqr.staff_qr_payload(
-                secret, args.name, args.base_url, staff_plain)
+                secret, args.name, base_url, staff_plain)
+        posters = _issue_qr_posters(getattr(args, "qr_out", None), fid, args.name,
+                                    secret, base_url, staff_plain=staff_plain,
+                                    member=True)
+        if posters:
+            out["qr_posters"] = posters
+            out["qr_posters_note"] = ("printable join-QR SVG(s) written (mode 600) "
+                                      "— they embed the field join secret; print, "
+                                      "post, then delete. No read-back exists after.")
         print(json.dumps(out, indent=2))
         return 0
 
@@ -190,13 +241,28 @@ def _cloud_dispatch(args, config_path: Path, cfg, conn, now: int) -> int:
         return 0
 
     if args.command == "staff-token-rotate":
-        if cloudstore.get_field(conn, args.field) is None:
+        field_row = cloudstore.get_field(conn, args.field)
+        if field_row is None:
             raise SystemExit(f"unknown field {args.field}")
         plain, digest = cloudauth.new_token()
         cloudstore.set_staff_token(conn, args.field, digest, now)
-        print(json.dumps({"field": args.field, "staff_invite_token": plain,
-                          "rotated_ms": now, "note": "SHOWN ONCE; old staff QRs "
-                          "stop granting roster-staff immediately."}, indent=2))
+        out = {"field": args.field, "staff_invite_token": plain,
+               "rotated_ms": now, "note": "SHOWN ONCE; old staff QRs stop "
+               "granting roster-staff immediately."}
+        base_url = getattr(args, "base_url", None) or cfg.public_base_url
+        secret = _cfg_field_secret(cfg, args.field)
+        # Re-issue only the STAFF poster (the member secret is unchanged by a
+        # staff-token rotation). Needs the field secret in this config store.
+        posters = _issue_qr_posters(getattr(args, "qr_out", None), args.field,
+                                    field_row["name"], secret, base_url,
+                                    staff_plain=plain, member=False) \
+            if secret is not None else {}
+        if posters:
+            out["qr_posters"] = posters
+            out["qr_posters_note"] = ("printable staff join-QR SVG written "
+                                      "(mode 600) — embeds the field secret; "
+                                      "print, post, then delete.")
+        print(json.dumps(out, indent=2))
         return 0
 
     raise SystemExit(f"unknown cloud command {args.command}")
@@ -324,7 +390,11 @@ def main() -> int:
     fa = sub.add_parser("field-add")
     fa.add_argument("--name", required=True)
     fa.add_argument("--base-url", default=None,
-                    help="https cloud base for the QR payloads (optional)")
+                    help="https cloud base for the QR payloads "
+                         "(defaults to config public_base_url)")
+    fa.add_argument("--qr-out", default=None,
+                    help="dir to write printable member+staff join-QR SVG "
+                         "posters at issuance (mode 600; secret only in bitmap)")
 
     oa = sub.add_parser("owner-add")
     oa.add_argument("--username", required=True)
@@ -337,6 +407,12 @@ def main() -> int:
 
     st = sub.add_parser("staff-token-rotate")
     st.add_argument("--field", required=True, help="field_id_hex")
+    st.add_argument("--base-url", default=None,
+                    help="https base for the staff QR poster "
+                         "(defaults to config public_base_url)")
+    st.add_argument("--qr-out", default=None,
+                    help="dir to write the printable staff join-QR SVG poster "
+                         "at rotation (mode 600; secret only in bitmap)")
 
     # E5 gateway → cloud sync (upload-only). Config supplies the cloud target +
     # gateway_sync_token; --batch-size overrides the config (still clamped 1..100).

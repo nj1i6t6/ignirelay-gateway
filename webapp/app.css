@@ -369,26 +369,8 @@ html, body {
 .roster-note-input { width: 100%; max-width: 260px; margin-top: 0; }
 .roster-role-select { padding: 3px 8px; }
 
-/* QR poster (print-friendly light card; the QR SVG carries its own white
- * quiet-zone so it scans on any background). */
-.qr-poster {
-  background: var(--ig-text-0);
-  color: var(--ig-bg-0);
-  border-radius: var(--ig-radius-card);
-  padding: 20px;
-  text-align: center;
-}
-.qr-caption { font-size: 16px; font-weight: 600; margin-bottom: 12px; }
-.qr-wrap { display: inline-block; }
-.qr-wrap svg { width: 100%; height: auto; max-width: 260px; display: block; }
-.qr-hint { font-size: 12px; margin-top: 12px; }
-
-@media print {
-  body > *:not(#qr-print) { display: none !important; }
-  #qr-print { position: static; background: none; padding: 0; display: block; }
-  #qr-print .dialog-head, #qr-print .dialog-actions { display: none; }
-  #qr-print .dialog { width: auto; border: none; }
-}
+/* (Join-QR posters are issued by the CLI at field-add / staff-token-rotate, not
+ * rendered in the web console — §12.4 no secret read-back. No QR styles here.) */
 
 /* ── narrow / mobile (≤640px): the appbar wraps instead of overflowing, and
  * wide tables scroll inside their own card rather than blowing out the page. */

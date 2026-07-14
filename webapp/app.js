@@ -86,6 +86,12 @@ let curFid = null;          // cloud: selected field_id_hex
 let curRole = null;         // cloud: this account's role on curFid
 let sessionUser = null;
 let sessionFields = [];
+// Monotonic guard: bumped on every field switch / logout / 401. A field-scoped
+// async response is only rendered when its captured (fid, epoch) still matches
+// the live pair — so a slow response for field A can never paint field B.
+let fieldEpoch = 0;
+function fieldGuard() { return { fid: curFid, epoch: fieldEpoch }; }
+function guardStale(g) { return g.fid !== curFid || g.epoch !== fieldEpoch; }
 
 function apiBase() { return MODE.cloud ? ("/api/v1/fields/" + curFid) : "/api"; }
 function authReady() { return MODE.cloud ? (curFid !== null) : !!getToken(); }
@@ -167,7 +173,9 @@ function showCloudLogin(withError) {
 }
 function hideCloudLogin() { show("cloud-login", false); }
 function onCloudUnauthorized() {
-  curFid = null;                     // stop the poll until re-auth
+  fieldEpoch++;                      // invalidate any in-flight field responses
+  clearAllPanels();                  // drop the previous field's data from the DOM
+  curFid = null; curRole = null;     // stop the poll until re-auth
   setConn(false, lastOkMs);
   showCloudLogin(false);
 }
@@ -192,6 +200,7 @@ byId("cloud-login-form").addEventListener("submit", async (e) => {
 });
 
 byId("logout").addEventListener("click", async () => {
+  fieldEpoch++;                      // invalidate any in-flight field responses
   try { await apiGet("/api/v1/auth/logout", { method: "POST", silent: true }); }
   catch (e) { /* ignore */ }
   sessionUser = null; sessionFields = []; curFid = null; curRole = null;
@@ -316,10 +325,12 @@ async function ackSos(eventId, btn) {
  * uses for /api/sos/active) — a person whose latest SOS state is safe/unsafe. */
 async function refreshResolved() {
   const host = byId("sos-resolved");
+  const g = fieldGuard();
   let data;
   try {
     data = await apiGet(apiBase() + "/events?type=SOS&limit=500");
   } catch (e) { return; }
+  if (guardStale(g)) return;    // field switched mid-flight — discard
   const latest = new Map();   // anon8 -> latest-by-first_seen SOS event
   data.events.forEach((e) => {
     if (e.anon8 == null) return;
@@ -390,9 +401,11 @@ async function refreshEvents() {
   if (evFilter.priority) q.set("priority", evFilter.priority);
   q.set("limit", String(evFilter.limit));
   q.set("offset", String(evFilter.offset));
+  const g = fieldGuard();
   let data;
   try { data = await apiGet(apiBase() + "/events?" + q.toString()); }
   catch (e) { return; }
+  if (guardStale(g)) return;    // field switched mid-flight — discard
   renderEvents(data);
 }
 
@@ -593,6 +606,7 @@ const POLL_MS = 3000;
 async function refresh() {
   if (document.hidden || !authReady()) return;
   const base = apiBase();
+  const g = fieldGuard();
   let sos, nodes, presence, events24;
   try {
     [sos, nodes, presence, events24] = await Promise.all([
@@ -602,6 +616,7 @@ async function refresh() {
       apiGet(base + "/events?since_ms=" + (Date.now() - 86400000) + "&limit=1"),
     ]);
   } catch (e) { return; }       // 401 / network already surfaced via apiGet
+  if (guardStale(g)) return;    // field switched mid-flight — discard stale data
   renderKpis(sos, nodes, presence, events24);
   if (activePanel === "sos") { renderSosActive(sos.active); await refreshResolved(); }
   else if (activePanel === "nodes") renderNodes(nodes.nodes);
@@ -715,6 +730,15 @@ function curFieldName() {
   const f = sessionFields.find((x) => x.field_id_hex === curFid);
   return f ? f.name : null;
 }
+function curFieldStatus() {
+  const f = sessionFields.find((x) => x.field_id_hex === curFid);
+  return f ? f.status : null;
+}
+// Owner may READ an archived field but not mutate it (§4 — archived is terminal
+// read-only); management controls are gated on this, mirroring the API.
+function canManageField() {
+  return curRole === "owner" && curFieldStatus() !== "archived";
+}
 
 function populateSwitcher() {
   const sel = byId("field-switch");
@@ -743,6 +767,7 @@ byId("field-switch").addEventListener("change", (e) => switchField(e.target.valu
 
 function switchField(fid) {
   if (!fid || fid === curFid) return;
+  fieldEpoch++;                   // invalidate any in-flight response for the old field
   curFid = fid;
   const f = sessionFields.find((x) => x.field_id_hex === fid);
   curRole = f ? f.role : null;
@@ -754,11 +779,16 @@ function switchField(fid) {
 }
 
 function applyRole() {
-  const isOwner = curRole === "owner";
+  // Management surfaces (`.owner-only` inside #panel-manage: name edit, lifecycle,
+  // policy, invite, E-CARE, roster edit column) appear only when the account can
+  // MUTATE this field — owner AND not archived. Archived → read-only banner, no
+  // mutation controls; owner still reads/exports. The API enforces the same.
+  const manage = canManageField();
   document.querySelectorAll(".tab.cloud-only").forEach((t) => t.removeAttribute("hidden"));
   document.querySelectorAll("#panel-manage .owner-only").forEach((n) => {
-    if (isOwner) n.removeAttribute("hidden"); else n.setAttribute("hidden", "");
+    if (manage) n.removeAttribute("hidden"); else n.setAttribute("hidden", "");
   });
+  show("mg-archived-banner", curRole === "owner" && curFieldStatus() === "archived");
   updateFieldLabel();
 }
 
@@ -766,7 +796,10 @@ function clearAllPanels() {
   acked.clear();
   ["sos-active", "sos-resolved", "events-body", "presence-body",
    "nodes-body", "roster-body"].forEach((id) => { const n = byId(id); if (n) clear(n); });
-  closeQrPoster();
+  // KPIs are field-scoped too — reset them so a switch/logout/401 never leaves
+  // the previous field's counts on screen (fix: E6-follow-up).
+  ["kpi-sos", "kpi-events", "kpi-presence", "kpi-nodes"].forEach((id) => setText(id, "—"));
+  show("mg-archived-banner", false);
   ["ecare-url", "ecare-key", "mg-name-input"].forEach((id) => {
     const n = byId(id); if (n) n.value = "";
   });
@@ -777,6 +810,7 @@ function clearAllPanels() {
 /* ── management data ─────────────────────────────────────────────────── */
 async function refreshManage() {
   if (!MODE.cloud || !curFid) return;
+  const g = fieldGuard();
   let meta, roster;
   try {
     [meta, roster] = await Promise.all([
@@ -784,6 +818,7 @@ async function refreshManage() {
       apiGet(apiBase() + "/roster"),
     ]);
   } catch (e) { return; }
+  if (guardStale(g)) return;    // field switched mid-flight — discard
   renderFieldMeta(meta);
   renderRoster(roster.roster || []);
 }
@@ -829,7 +864,7 @@ function renderFieldMeta(meta) {
 function renderRoster(rows) {
   const body = byId("roster-body"); clear(body);
   show("roster-empty", rows.length === 0);
-  const isOwner = curRole === "owner";
+  const isOwner = canManageField();   // archived → read-only even for the owner
   rows.forEach((r) => {
     const tr = el("tr");
     const who = el("td", "mono", trunc(r.anon8, 8)); who.title = r.anon8; tr.append(who);
@@ -868,9 +903,11 @@ function renderRoster(rows) {
 
 /* ── management mutations (owner; the API enforces role) ─────────────── */
 async function patchField(body) {
+  const g = fieldGuard();
   let meta;
   try { meta = await apiGet(apiBase(), { method: "PATCH", body }); }
   catch (e) { return; }
+  if (guardStale(g)) return;         // switched away before the PATCH returned
   renderFieldMeta(meta);
   await refreshSessionField();      // status/name change → refresh switcher labels
 }
@@ -909,57 +946,22 @@ byId("btn-ecare-clear").addEventListener("click", () => {
   patchField({ ecare_api_key: null });
 });
 
-/* ── QR posters (server-side SVG; secret only in the bitmap) ──────────── */
-byId("btn-member-qr").addEventListener("click", async () => {
-  let svg;
-  try {
-    const r = await apiGet(apiBase() + "/member-qr.svg", { raw: true });
-    svg = await r.text();
-  } catch (e) {
-    setText("mg-staff-note",
-            "無法產生成員 QR：請確認伺服器已設定 public_base_url（https）。");
-    return;
-  }
-  openQrPoster("成員邀請 QR", curFieldName() || "烽傳場域",
-               "用烽傳 App 掃描以加入場域（成員）", svg);
-});
-
+/* ── staff-token rotation ─────────────────────────────────────────────────
+ * Rotates the staff invite token. The response carries the plaintext token
+ * ONCE; the console shows only its masked tail — never the full token, and no
+ * QR (the join secret has no HTTP read-back, §12.4). The printable staff QR is
+ * issued by the CLI `staff-token-rotate --qr-out` at this same moment. */
 byId("btn-staff-rotate").addEventListener("click", async () => {
-  if (!window.confirm("輪換後，舊的 staff QR 會立即失效。確定要輪換嗎？")) return;
+  if (!window.confirm("輪換後，舊的 staff token / QR 會立即失效。確定要輪換嗎？")) return;
   let res;
   try { res = await apiGet(apiBase() + "/staff-token/rotate", { method: "POST", body: {} }); }
   catch (e) { return; }
   const tok = res.staff_invite_token || "";
   const tail = tok.length > 4 ? "…" + tok.slice(-4) : "…";
-  if (res.staff_qr_svg) {
-    setText("mg-staff-note", "已輪換 staff token（僅顯示尾碼 " + tail + "）。");
-    openQrPoster("staff 邀請 QR", curFieldName() || "烽傳場域",
-                 "用烽傳 App 掃描以加入場域（staff）", res.staff_qr_svg);
-  } else {
-    setText("mg-staff-note",
-            "已輪換 staff token（尾碼 " + tail + "）。設定 public_base_url（https）後可產生 QR 海報。");
-  }
+  setText("mg-staff-note",
+          "已輪換 staff token（僅顯示尾碼 " + tail + "）。可列印 QR 海報請於伺服器以 "
+          + "staff-token-rotate --qr-out <目錄> 於此刻取得。");
 });
-
-function openQrPoster(title, caption, hint, svg) {
-  setText("qr-title", title);
-  setText("qr-caption", caption);
-  setText("qr-hint", hint);
-  const host = byId("qr-svg");
-  clear(host);
-  host.innerHTML = svg;             // server-generated segno SVG (path-only, no script)
-  show("qr-print", true);
-}
-function closeQrPoster() {
-  show("qr-print", false);
-  const host = byId("qr-svg");
-  if (host) clear(host);            // drop the secret-bearing SVG from the DOM on close
-}
-byId("qr-close").addEventListener("click", closeQrPoster);
-byId("qr-print").addEventListener("click", (ev) => {
-  if (ev.target === byId("qr-print")) closeQrPoster();
-});
-byId("qr-do-print").addEventListener("click", () => window.print());
 
 /* expose utils (keeps the template contract: relTime / setConn / apiGet) */
 window.IgniShell = { relTime, setConn, apiGet };

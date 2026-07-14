@@ -903,3 +903,33 @@ E1 contract sign-off: 2026-07-09
 - **deviation / BLOCKED: none（上列 3 點為範圍/依賴說明，非 blocker）。**
 - next: 回報 Codex 覆審 E6-follow-up。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
 - commit：`docs: STATUS entry — E6-follow-up READY-FOR-REVIEW @ c1f4981`
+
+---
+
+## E6-follow-up-2 — 完整 field isolation + 安全邀請輪換 — READY-FOR-REVIEW（2026-07-14）
+
+分支 `e6-cloud-owner-console`（承 E6-follow-up `c1f4981`）。Codex 覆審裁定「E6-follow-up 後端修正原則接受」（獨立重跑 243 OK/skipped=1、QR decoder non-skipped PASS、frozen diff 空），但點出 **6 個前端隔離 / CLI 安全殘餘問題**，要求只做 follow-up-2，仍留本分支、**不改 frozen、不開 E7/EC、不 merge/push**。逐項確認為真並修（無反駁）。
+
+### 一、四必修（逐項）
+1. **完整 field epoch isolation**（bug：只有 poll/refresh 系列有 guard；`ackSos`／`openDetail`／`downloadExport`／`patchRoster` 的 await 後續無 guard，慢回應可污染新場域）。所有 field-scoped async continuation 現一律先 `const g = fieldGuard()`、await 後 `if (guardStale(g)) return` 才動 DOM/global/觸發下載，涵蓋 `ackSos`（不污染全域 `acked`／按鈕）、`openDetail`（不把 A 詳情開在 B 上）、`downloadExport`（切走後不下載舊場域匯出，blob 前後雙檢）、`patchRoster`（切走後不 refresh 新場域）＋既有 `refresh`/`refreshResolved`/`refreshEvents`/`refreshManage`/`patchField`。
+2. **真正清除跨場域殘留**（bug：`clearAllPanels` 只清表格/KPI；管理頁 field ID/名稱/狀態/政策/E-CARE 尾碼/事件詳情/地圖未清；401/logout 未清 `sessionUser`/`sessionFields`/使用者名稱/場域選單）。新增 `clearSession()`（logout 與 401 共用）：清 `sessionUser`/`sessionFields`/`curFid`/`curRole`、`cloud-username`→「—」、清空 field 選單、隱 role chip，再 `clearAllPanels()`。`clearAllPanels` 擴充：清 `mg-transitions`、`mg-fid`/`mg-name`/`mg-created`/`mg-changed`/`mg-status`→「—」、`mg-policy-current`/`ecare-current` 復位、關閉並清空事件詳情 overlay、清地圖掛載並回 empty-state。⇒ **新場域載入失敗時絕不殘留上一場域資料**。
+3. **修正 Web staff-token UX（安全方案 A）**（bug：web「輪換 staff token」按鈕會立即失效舊 QR 卻發不出新海報、又叫使用者去跑會再輪一次的 CLI＝破壞性且無用）。移除該按鈕與其 HTTP 呼叫；invite card 只留靜態狀態「邀請與輪換由一次性 issuance 管理」（無操作教學、無內部里程碑）。frozen HTTP rotate 端點依契約保留但 web 不再呼叫。CLI `staff-token-rotate --qr-out` 改為**先驗 field 非 archived＋secret 存在＋https base＋輸出目錄可用，成功寫出 SVG 海報後才 commit 新 token digest**（`set_staff_token` 移到最後）；SVG 寫入失敗 ⇒ raise、**舊 token digest 完全不變**（無 dead rotation）。archived 場域一律拒絕輪換。
+4. **測試**：CLI `test_staff_rotate_writes_poster_then_commits`（happy path：海報存在＋digest 變）、`test_staff_rotate_poster_write_failure_keeps_old_token`（mock `_write_svg_600` OSError→command fail＋digest 不變）、`test_staff_rotate_refuses_archived`；webapp shell 擴充 `test_field_switch_has_epoch_guard`（斷言 8 個 async continuation 各自帶 `guardStale`）、`test_switch_logout_401_clear_cross_field_residue`（`clearSession`／`cloud-username`／`mg-fid`／`detail`／`map-mount`）、`test_web_has_no_staff_token_rotation`（無 `btn-staff-rotate`、js 不呼叫 `staff-token/rotate`、有 `mg-invite-status`）。**deterministic delayed-response 於真瀏覽器逐一驗證**（見二）。
+
+### 二、驗證
+- `python -X tracemalloc -W error::ResourceWarning -m unittest discover -s tests`：**248 OK（skipped=1＝bsim live-pipeline）**，較 E6-follow-up 243 +5（3 CLI＋2 webapp shell）；**0 ResourceWarning**。QR decoder gate 續 non-skipped PASS。
+- DESIGN_LANGUAGE §6 gates 逐條：gradient 0／CDN 0／external-URL 0／index.html+app.js 色字面值 0／app.css 非 `var(--ig-*)` 色 0／true-emoji 0（三檔掃描）；`data-sample` 0；`TODO|PLACEHOLDER|TBD|FIXME`（大寫 scaffolding marker）0。
+- **frozen diff 空**：`docs/specs/cloud_api_v1.md`／`docs/API_V1.md`／`webapp/tokens.css`／`wire.py` 對 E5 base `2934d66` byte-identical。
+- 檔數：**5 gateway-only**（`webapp/app.js`、`webapp/index.html`、`ignirelay_gateway/cli.py`、`tests/test_cloud_console.py`、`tests/test_cloud_cli.py`）；App `e4-app-cloud-integration`／`d0-hw-retarget`／lab／field-node 未碰。
+- **真 uvicorn（loopback:8099，cloud form，2 場域 F1 active＋F2 active，TEST-ONLY 隨機 secret）＋ in-app 瀏覽器煙霧（cloud 模式、owner1 登入）**：
+  - **openDetail 競態**：延遲 F1 `/events/RACEID` 800ms→呼叫 `openDetail` 後立即 `switchField(F2)`；F1 慢回應 resolve 後 `#detail` 仍 hidden、`detail-body` 空（`PASS:true`）。
+  - **ackSos 競態**：延遲 F1 ack 800ms→切 F2；delayed 201 resolve 後全域 `acked` 未含該 id、按鈕文字/disabled 不變（`PASS:true`）。
+  - **401 清 DOM**：管理頁載入後強制下一 field apiGet 401；事後 `cloud-username`→「—」、field 選單 0 項、`mg-fid`/`mg-name`/`mg-status`→「—」、`ecare-current`→「目前金鑰：—」、`sessionUser`=null／`sessionFields`=0／`curFid`/`curRole`=null、`#detail` hidden、cloud-login overlay 顯示（`PASS:true`）。
+  - 水平溢出於 **1440/1024/390** 各 panel（manage/events/sos/nodes/presence）全 **0**；**網路請求全 127.0.0.1:8099（零外網主機）**；console 0 error。（截圖服務逾時＝既知 pane infra 問題，非 app；改以 JS `scrollWidth−clientWidth` 與 DOM 斷言為客觀證據。）
+
+### 三、deviation
+- 無新增 deviation。E6-follow-up 三點範圍/依賴說明（`segno` runtime／`pyzbar`+`Pillow` 移 dev、QR＝一次性 CLI issuance、E-CARE app-bundle 全值）續有效，本輪未再更動 requirements/依賴。
+- **安全紅線自檢**：join secret 無 HTTP readback（§12.4）續守；web staff-rotate 已移除⇒不再有「發不出海報卻失效舊 QR」的破壞性操作；CLI 輪換改為 poster-before-commit，失敗保舊 token；secret/token/password/session 未進 URL/log/localStorage/明碼 DOM；角色仍於 API 層強制；未改任何 frozen/wire 契約。
+- **deviation / BLOCKED: none。**
+- next: 回報 Codex 最終覆審 E6（含 follow-up-1/2）。通過才由 Owner/Codex 記 E6 sign-off；E7/EC 未開、等指令。E2 §10 真 VPS USER-GATE 仍待 Owner（與本地 E6 無關）。
+- commit：`[E6-follow-up-2] complete field isolation and safe invite rotation @ f5dcdfd` ＋ `docs: STATUS entry — E6-follow-up-2 READY-FOR-REVIEW @ f5dcdfd`

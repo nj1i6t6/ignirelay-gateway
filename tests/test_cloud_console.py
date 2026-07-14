@@ -490,8 +490,13 @@ class CloudWebappShellTests(unittest.TestCase):
         js = self.client.get("/app.js").text
         self.assertIn("fieldEpoch", js)
         self.assertIn("guardStale", js)
-        # switch + logout + 401 each bump the epoch (≥3 sites).
-        self.assertGreaterEqual(js.count("fieldEpoch++"), 3)
+        # The field epoch advances on all three paths: a field switch bumps it
+        # directly; logout + 401 bump it via clearSession() (which also bumps the
+        # session generation). So no path can let a stale response paint a field.
+        self.assertIn("fieldEpoch++", _fn_body(js, "function switchField"))
+        self.assertIn("fieldEpoch++", _fn_body(js, "function clearSession"))
+        self.assertIn("clearSession()", _fn_body(js, 'byId("logout").addEventListener'))
+        self.assertIn("clearSession()", _fn_body(js, "function onCloudUnauthorized"))
         # the poll discards a stale field response before rendering.
         self.assertIn("if (guardStale(g)) return", js)
         # EVERY field-scoped async continuation — not just the poll — captures a
@@ -523,6 +528,50 @@ class CloudWebappShellTests(unittest.TestCase):
         self.assertNotIn('id="btn-staff-rotate"', html)
         self.assertNotIn("staff-token/rotate", js)
         self.assertIn('id="mg-invite-status"', html)
+
+    # ── E6-follow-up-3 必修1: session-identity writes are generation-guarded ──
+    def test_session_identity_writes_are_generation_guarded(self) -> None:
+        js = self.client.get("/app.js").text
+        self.assertIn("sessionEpoch", js)
+        # clearSession() bumps the session generation, so a logout / 401 invalidates
+        # any in-flight /auth/session load — a slow response cannot resurrect a
+        # signed-out session by re-filling sessionFields / username / switcher.
+        self.assertIn("sessionEpoch++", _fn_body(js, "function clearSession"))
+        # both session-identity loaders capture that generation before their await
+        # and discard on mismatch (no re-populate, no onSession / applyRole).
+        for decl in ("async function cloudBootstrap(",
+                     "async function refreshSessionField("):
+            body = _fn_body(js, decl)
+            self.assertIn("sessionEpoch", body, decl)
+            self.assertIn("!== sessionEpoch", body, decl)
+
+    def test_logout_clears_ui_before_network(self) -> None:
+        js = self.client.get("/app.js").text
+        handler = _fn_body(js, 'byId("logout").addEventListener')
+        # the DOM is wiped + login shown synchronously; the logout POST is
+        # best-effort and NEVER awaited, so a stalled network can't keep the
+        # field's data on screen (必修1).
+        self.assertIn("clearSession()", handler)
+        self.assertNotIn("await apiGet", handler)          # not gated on the network
+        self.assertIn(".catch(", handler)                  # fire-and-forget
+        self.assertLess(handler.index("clearSession()"),
+                        handler.index("auth/logout"))      # clear happens first
+
+    # ── E6-follow-up-3 必修2: no stale "nothing here" verdict on a failed load ──
+    def test_clear_panels_hides_field_empty_states(self) -> None:
+        js = self.client.get("/app.js").text
+        body = _fn_body(js, "function clearAllPanels")
+        for eid in ("sos-empty", "sos-resolved-empty", "events-empty",
+                    "presence-empty", "nodes-empty", "roster-empty"):
+            self.assertIn(eid, body, eid)
+        # they are HIDDEN in clearAllPanels; each render function re-decides later.
+        self.assertIn("show(id, false)", body)
+
+    def test_invite_card_is_plain_chinese(self) -> None:
+        html = self.client.get("/").text
+        # the invite card explains itself in plain Chinese — no English jargon.
+        self.assertNotIn("issuance", html)
+        self.assertIn("一次性核發", html)
 
 
 if __name__ == "__main__":

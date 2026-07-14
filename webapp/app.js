@@ -92,6 +92,12 @@ let sessionFields = [];
 let fieldEpoch = 0;
 function fieldGuard() { return { fid: curFid, epoch: fieldEpoch }; }
 function guardStale(g) { return g.fid !== curFid || g.epoch !== fieldEpoch; }
+// Session-identity generation: bumped by clearSession() (logout / 401). A slow
+// /auth/session response (bootstrap or refresh) that resolves AFTER the account
+// has been cleared must NOT re-populate sessionUser / sessionFields / switcher —
+// that would resurrect a signed-out session. Every async path that writes session
+// identity captures this before its await and discards on mismatch (必修1).
+let sessionEpoch = 0;
 
 function apiBase() { return MODE.cloud ? ("/api/v1/fields/" + curFid) : "/api"; }
 function authReady() { return MODE.cloud ? (curFid !== null) : !!getToken(); }
@@ -173,8 +179,7 @@ function showCloudLogin(withError) {
 }
 function hideCloudLogin() { show("cloud-login", false); }
 function onCloudUnauthorized() {
-  fieldEpoch++;                      // invalidate any in-flight field responses
-  clearSession();                    // drop identity + the field's data from the DOM
+  clearSession();                    // bumps generations + drops identity/field data
   setConn(false, lastOkMs);
   showCloudLogin(false);
 }
@@ -185,6 +190,8 @@ function onCloudUnauthorized() {
 // residue, so a re-login — possibly as a different account — can never surface
 // the previous session's data (E6-follow-up-2 必修2).
 function clearSession() {
+  sessionEpoch++;                    // invalidate any in-flight session-identity load
+  fieldEpoch++;                      // invalidate any in-flight field-scoped response
   sessionUser = null; sessionFields = []; curFid = null; curRole = null;
   setText("cloud-username", "—");
   const sel = byId("field-switch"); if (sel) clear(sel);
@@ -211,12 +218,16 @@ byId("cloud-login-form").addEventListener("submit", async (e) => {
   await cloudBootstrap();
 });
 
-byId("logout").addEventListener("click", async () => {
-  fieldEpoch++;                      // invalidate any in-flight field responses
-  try { await apiGet("/api/v1/auth/logout", { method: "POST", silent: true }); }
-  catch (e) { /* ignore */ }
+byId("logout").addEventListener("click", () => {
+  // Clear the DOM + bump the session generation FIRST so nothing sensitive stays
+  // on screen — and no in-flight response can repaint it — while the network call
+  // is still going. A stalled logout must never keep the field's data visible (必修1).
   clearSession();
   showCloudLogin(false);
+  // Best-effort server-side session teardown; the session cookie is sent
+  // regardless of the JS state we just cleared. We do NOT await it — the UI is
+  // already safe, and a slow/failed logout POST must not gate the screen wipe.
+  apiGet("/api/v1/auth/logout", { method: "POST", silent: true }).catch(() => {});
 });
 
 /* ── formatters ──────────────────────────────────────────────────────── */
@@ -707,9 +718,11 @@ const TRANSITIONS = {
 };
 
 async function cloudBootstrap() {
+  const gen = sessionEpoch;
   let sess;
   try { sess = await apiGet("/api/v1/auth/session"); }
   catch (e) { showCloudLogin(false); return; }
+  if (gen !== sessionEpoch) return;   // logged out mid-bootstrap — do not resurrect
   onSession(sess);
 }
 
@@ -735,14 +748,16 @@ function onSession(sess) {
 }
 
 async function refreshSessionField() {
-  try {
-    const s = await apiGet("/api/v1/auth/session");
-    sessionFields = Array.isArray(s.fields) ? s.fields : [];
-    const f = sessionFields.find((x) => x.field_id_hex === curFid);
-    if (f) curRole = f.role;
-    populateSwitcher();
-    applyRole();
-  } catch (e) { /* handled in apiGet */ }
+  const gen = sessionEpoch;
+  let s;
+  try { s = await apiGet("/api/v1/auth/session"); }
+  catch (e) { return; }                 // handled in apiGet
+  if (gen !== sessionEpoch) return;     // logged out / re-authed mid-flight — discard
+  sessionFields = Array.isArray(s.fields) ? s.fields : [];
+  const f = sessionFields.find((x) => x.field_id_hex === curFid);
+  if (f) curRole = f.role;
+  populateSwitcher();
+  applyRole();
 }
 
 function curFieldName() {
@@ -818,6 +833,12 @@ function clearAllPanels() {
    "nodes-body", "roster-body", "mg-transitions"].forEach((id) => {
     const n = byId(id); if (n) clear(n);
   });
+  // Each field-specific empty state is a CONCLUSION about a loaded field ("no
+  // SOS", "no nodes"). Hide them all on switch/logout/401 so that until the NEW
+  // field's data renders successfully, we never show the previous field's — or a
+  // FAILED load's — "nothing here" verdict on a disaster board (E6-follow-up-3 必修2).
+  ["sos-empty", "sos-resolved-empty", "events-empty",
+   "presence-empty", "nodes-empty", "roster-empty"].forEach((id) => show(id, false));
   // KPIs are field-scoped too — reset them so a switch/logout/401 never leaves
   // the previous field's counts on screen (fix: E6-follow-up).
   ["kpi-sos", "kpi-events", "kpi-presence", "kpi-nodes"].forEach((id) => setText(id, "—"));

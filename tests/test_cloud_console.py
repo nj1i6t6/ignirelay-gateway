@@ -404,6 +404,21 @@ class CloudConsoleTests(unittest.TestCase):
         self.assertEqual(r.status_code, 403)
         self.assertEqual(r.json()["error"], "field_closed")
 
+    # ── E6-follow-up-4: logout durably destroys the server session + cookie ───
+    def test_logout_destroys_session_and_cookie(self) -> None:
+        c = self._owner()
+        self.assertEqual(self.client.get("/api/v1/auth/session",
+                                         cookies=c).status_code, 200)
+        r = self.client.post("/api/v1/auth/logout", cookies=c)
+        self.assertEqual(r.status_code, 204)                    # frozen contract: 204
+        # session destroyed server-side — the SAME cookie no longer authenticates
+        self.assertEqual(self.client.get("/api/v1/auth/session",
+                                         cookies=c).status_code, 401)
+        # ...and the logout response clears the session cookie
+        setck = r.headers.get("set-cookie", "").lower()
+        self.assertIn("ig_cloud_session", setck)
+        self.assertTrue("max-age=0" in setck or "expires=" in setck)
+
 
 class CliQrIssuanceTests(unittest.TestCase):
     """The join QR is a ONE-TIME issuance artefact rendered by the CLI at
@@ -548,14 +563,14 @@ class CloudWebappShellTests(unittest.TestCase):
     def test_logout_clears_ui_before_network(self) -> None:
         js = self.client.get("/app.js").text
         handler = _fn_body(js, 'byId("logout").addEventListener')
-        # the DOM is wiped + login shown synchronously; the logout POST is
-        # best-effort and NEVER awaited, so a stalled network can't keep the
-        # field's data on screen (必修1).
+        # the click handler wipes the DOM synchronously and does NOT await the
+        # server teardown, so a stalled logout can't keep field data on screen.
+        # (The teardown itself IS awaited inside durableLogout — see the
+        # durability test — but that runs after the DOM is already clear.)
         self.assertIn("clearSession()", handler)
-        self.assertNotIn("await apiGet", handler)          # not gated on the network
-        self.assertIn(".catch(", handler)                  # fire-and-forget
+        self.assertNotIn("await", handler)                     # handler never awaits
         self.assertLess(handler.index("clearSession()"),
-                        handler.index("auth/logout"))      # clear happens first
+                        handler.index("durableLogout()"))      # clear before teardown
 
     # ── E6-follow-up-3 必修2: no stale "nothing here" verdict on a failed load ──
     def test_clear_panels_hides_field_empty_states(self) -> None:
@@ -572,6 +587,29 @@ class CloudWebappShellTests(unittest.TestCase):
         # the invite card explains itself in plain Chinese — no English jargon.
         self.assertNotIn("issuance", html)
         self.assertIn("一次性核發", html)
+
+    # ── E6-follow-up-4: durable, keepalive logout through the single fetch path ─
+    def test_logout_is_durable_and_keepalive(self) -> None:
+        html = self.client.get("/").text
+        js = self.client.get("/app.js").text
+        # the click still wipes the DOM synchronously first (instantly safe) …
+        handler = _fn_body(js, 'byId("logout").addEventListener')
+        self.assertIn("clearSession()", handler)
+        # … then hands off to a DURABLE server teardown.
+        self.assertIn("durableLogout()", handler)
+        body = _fn_body(js, "async function durableLogout")
+        self.assertIn("await apiGet", body)              # awaited, NOT fire-and-forget
+        self.assertIn('"/api/v1/auth/logout"', body)
+        self.assertIn("keepalive: true", body)           # survives tab close / nav
+        self.assertIn("raw: true", body)                 # 204 has no body
+        # a failure is surfaced (never swallowed) + retry re-runs the teardown.
+        self.assertIn('show("cl-logout-error", true)', body)
+        self.assertIn("durableLogout", _fn_body(js, 'byId("cl-logout-retry")'))
+        self.assertIn('id="cl-logout-error"', html)
+        self.assertIn('id="cl-logout-retry"', html)
+        # keepalive is forwarded into fetch opts through the SINGLE apiGet path.
+        self.assertIn("opts.keepalive = true", js)
+        self.assertEqual(js.count("await fetch("), 1)
 
 
 if __name__ == "__main__":

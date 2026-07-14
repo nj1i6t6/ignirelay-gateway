@@ -285,6 +285,15 @@
       <button class="btn primary" type="submit">登入</button>
     </div>
   </form>
+  <!-- Durable-logout failure banner (E6-follow-up-4): the login form stays paused
+       until the server confirms teardown; retry lives OUTSIDE the form so the busy
+       lock never disables it. -->
+  <div class="dialog" hidden id="cl-logout-error">
+    <div class="dialog-msg">伺服器登出未完成，請檢查連線後重試。在確認登出成功前，請勿離開此頁——您的登入階段可能仍然有效。</div>
+    <div class="dialog-actions">
+      <button class="btn primary" type="button" id="cl-logout-retry">重試登出</button>
+    </div>
+  </div>
 </div>
 
 <!-- Join-QR posters are issued ONLY by the CLI at field-add / staff-token-rotate

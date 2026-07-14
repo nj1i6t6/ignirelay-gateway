@@ -114,7 +114,8 @@ function clearToken() { localStorage.removeItem(TOKEN_KEY); }
  * session / token are NEVER placed in localStorage in cloud mode. 401 maps to
  * the mode's login; every success/failure reports to setConn().
  * options: { method, body (json), raw (return Response), silent (no 401/conn
- * side effects — for probes / login where the caller handles errors) }. */
+ * side effects — for probes / login where the caller handles errors), keepalive
+ * (fetch keepalive — the request survives an immediate tab close / navigation) }. */
 async function apiGet(path, options = {}) {
   const opts = { method: options.method || "GET", headers: {} };
   if (MODE.cloud) {
@@ -127,6 +128,7 @@ async function apiGet(path, options = {}) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(options.body);
   }
+  if (options.keepalive) opts.keepalive = true;   // survive tab close / navigation
   let res;
   try {
     res = await fetch(path, opts);
@@ -197,6 +199,10 @@ function clearSession() {
   const sel = byId("field-switch"); if (sel) clear(sel);
   show("field-role", false);
   clearAllPanels();
+  // A durable-logout failure banner belongs only to a pending teardown; a fresh
+  // 401 / login must start with the login form usable and the banner hidden.
+  show("cl-logout-error", false);
+  setCloudLoginBusy(false);
 }
 
 byId("cloud-login-form").addEventListener("submit", async (e) => {
@@ -218,17 +224,41 @@ byId("cloud-login-form").addEventListener("submit", async (e) => {
   await cloudBootstrap();
 });
 
+// Durable server-side logout (E6-follow-up-4). clearSession() has already wiped the
+// DOM + bumped the session generation, so the screen is safe the instant the button
+// is pressed; this makes the *server* teardown durable. `keepalive` lets the POST
+// outlive an immediate tab close / navigation, so the session AND its HttpOnly
+// cookie are really destroyed (frozen contract: logout destroys session + cookie).
+// The login form stays PAUSED until the server confirms (204); a failure is NEVER
+// swallowed — it raises a warning + retry, so the user can't wrongly assume the
+// session is gone. `raw`: logout answers 204 (no body) — never call res.json().
+function setCloudLoginBusy(on) {
+  const form = byId("cloud-login-form");
+  if (!form) return;
+  Array.prototype.forEach.call(form.elements, (elm) => { elm.disabled = !!on; });
+}
+
+async function durableLogout() {
+  setCloudLoginBusy(true);            // no fresh login until teardown is confirmed
+  show("cl-logout-error", false);
+  try {
+    await apiGet("/api/v1/auth/logout",
+                 { method: "POST", raw: true, silent: true, keepalive: true });
+  } catch (e) {
+    show("cl-logout-error", true);    // NOT silent; form stays paused; retry offered
+    return false;
+  }
+  show("cl-logout-error", false);
+  setCloudLoginBusy(false);           // 204 confirmed — a fresh login is now safe
+  return true;
+}
+
 byId("logout").addEventListener("click", () => {
-  // Clear the DOM + bump the session generation FIRST so nothing sensitive stays
-  // on screen — and no in-flight response can repaint it — while the network call
-  // is still going. A stalled logout must never keep the field's data visible (必修1).
-  clearSession();
+  clearSession();                     // wipe DOM + bump generation FIRST (instantly safe)
   showCloudLogin(false);
-  // Best-effort server-side session teardown; the session cookie is sent
-  // regardless of the JS state we just cleared. We do NOT await it — the UI is
-  // already safe, and a slow/failed logout POST must not gate the screen wipe.
-  apiGet("/api/v1/auth/logout", { method: "POST", silent: true }).catch(() => {});
+  durableLogout();                    // then tear the server session down durably
 });
+byId("cl-logout-retry").addEventListener("click", () => durableLogout());
 
 /* ── formatters ──────────────────────────────────────────────────────── */
 function trunc(s, n) { s = s == null ? "" : String(s); return s.length > n ? s.slice(0, n) + "…" : s; }

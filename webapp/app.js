@@ -115,7 +115,15 @@ function clearToken() { localStorage.removeItem(TOKEN_KEY); }
  * the mode's login; every success/failure reports to setConn().
  * options: { method, body (json), raw (return Response), silent (no 401/conn
  * side effects — for probes / login where the caller handles errors), keepalive
- * (fetch keepalive — the request survives an immediate tab close / navigation) }. */
+ * (fetch keepalive — the request survives an immediate tab close / navigation) }.
+ * A rejected HTTP response throws an Error carrying `.status` (the numeric code);
+ * a transport failure throws the raw fetch error (no `.status`). Callers that must
+ * branch on the outcome (durable logout) key off `.status`, never the message. */
+function httpError(status, msg) {
+  const e = new Error(msg || ("HTTP " + status));
+  e.status = status;                 // reliable, machine-checkable — not display text
+  return e;
+}
 async function apiGet(path, options = {}) {
   const opts = { method: options.method || "GET", headers: {} };
   if (MODE.cloud) {
@@ -141,11 +149,11 @@ async function apiGet(path, options = {}) {
       if (MODE.cloud) { onCloudUnauthorized(); }
       else { clearToken(); setConn(false, lastOkMs); showLogin(true); }
     }
-    throw new Error("unauthorized");
+    throw httpError(401, "unauthorized");
   }
   if (!res.ok) {
     if (!options.silent) setConn(false, lastOkMs);
-    throw new Error("HTTP " + res.status);
+    throw httpError(res.status, "HTTP " + res.status);
   }
   lastOkMs = Date.now();
   if (!options.silent) setConn(true, lastOkMs);
@@ -229,9 +237,20 @@ byId("cloud-login-form").addEventListener("submit", async (e) => {
 // is pressed; this makes the *server* teardown durable. `keepalive` lets the POST
 // outlive an immediate tab close / navigation, so the session AND its HttpOnly
 // cookie are really destroyed (frozen contract: logout destroys session + cookie).
-// The login form stays PAUSED until the server confirms (204); a failure is NEVER
-// swallowed — it raises a warning + retry, so the user can't wrongly assume the
-// session is gone. `raw`: logout answers 204 (no body) — never call res.json().
+// The login form stays PAUSED until the outcome is TERMINAL; `raw`: logout answers
+// 204 (no body) — never call res.json().
+//
+// Outcome classification (E6-follow-up-5) keys off the numeric status, never the
+// message — an expired / revoked session is a legitimate 401 from the frozen API,
+// and for a *logout* that is success: there is no session left to destroy, so the
+// login form must be restored instead of dead-locked behind an unrecoverable retry:
+//   204        → session destroyed now.            } terminal success:
+//   401        → session already gone (expired /   }   hide warning, re-enable login.
+//                revoked); nothing to tear down.   }
+//   network /  → the session may still be alive;   → keep the form paused + surface a
+//   other HTTP    the teardown is NOT confirmed.       warning + retry (never swallow).
+// This 401-as-success handling is scoped to THIS path (silent:true keeps apiGet from
+// running its global onCloudUnauthorized) — 401 stays authoritative everywhere else.
 function setCloudLoginBusy(on) {
   const form = byId("cloud-login-form");
   if (!form) return;
@@ -239,17 +258,20 @@ function setCloudLoginBusy(on) {
 }
 
 async function durableLogout() {
-  setCloudLoginBusy(true);            // no fresh login until teardown is confirmed
+  setCloudLoginBusy(true);            // no fresh login until the outcome is terminal
   show("cl-logout-error", false);
   try {
     await apiGet("/api/v1/auth/logout",
                  { method: "POST", raw: true, silent: true, keepalive: true });
   } catch (e) {
-    show("cl-logout-error", true);    // NOT silent; form stays paused; retry offered
-    return false;
+    if (!(e && e.status === 401)) {   // network / non-401 HTTP: teardown NOT confirmed
+      show("cl-logout-error", true);  //   → NOT silent; form stays paused; retry offered
+      return false;
+    }
+    // 401 → the server has no such session anymore: terminal success, fall through.
   }
   show("cl-logout-error", false);
-  setCloudLoginBusy(false);           // 204 confirmed — a fresh login is now safe
+  setCloudLoginBusy(false);           // 204 or 401 confirmed — a fresh login is now safe
   return true;
 }
 

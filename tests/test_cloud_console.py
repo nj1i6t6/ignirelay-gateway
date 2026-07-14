@@ -419,6 +419,24 @@ class CloudConsoleTests(unittest.TestCase):
         self.assertIn("ig_cloud_session", setck)
         self.assertTrue("max-age=0" in setck or "expires=" in setck)
 
+    # ── E6-follow-up-5: logging out an expired/revoked session answers 401 ────
+    # The durable-logout client treats THAT as terminal success (nothing left to
+    # destroy) instead of dead-locking the login form — see the shell test
+    # test_durable_logout_treats_401_as_terminal_success.
+    def test_logout_of_revoked_session_answers_401(self) -> None:
+        sid = H.login(self.client, "owner1")
+        c = H.sess(sid)
+        self.assertEqual(self.client.get("/api/v1/auth/session",
+                                         cookies=c).status_code, 200)
+        # session lifetime lapses (24h) OR the session is revoked out-of-band:
+        # either way it is gone server-side. Delete it to model both.
+        conn = db.connect(Path(self.cfg.db_path))
+        cloudstore.delete_session(conn, sid)
+        conn.close()
+        # logging out the now-stale cookie is a legitimate 401 (frozen API §… auth).
+        self.assertEqual(self.client.post("/api/v1/auth/logout",
+                                          cookies=c).status_code, 401)
+
 
 class CliQrIssuanceTests(unittest.TestCase):
     """The join QR is a ONE-TIME issuance artefact rendered by the CLI at
@@ -610,6 +628,26 @@ class CloudWebappShellTests(unittest.TestCase):
         # keepalive is forwarded into fetch opts through the SINGLE apiGet path.
         self.assertIn("opts.keepalive = true", js)
         self.assertEqual(js.count("await fetch("), 1)
+
+    # ── E6-follow-up-5: an expired/revoked-session logout must not dead-lock ──
+    def test_durable_logout_treats_401_as_terminal_success(self) -> None:
+        js = self.client.get("/app.js").text
+        # apiGet throws HTTP errors carrying a machine-checkable `.status` (numeric
+        # code), NOT just a display message — so the logout path branches reliably.
+        self.assertIn("e.status = status", js)                 # httpError sets it
+        self.assertIn("throw httpError(401,", js)              # 401 → status 401
+        self.assertIn("throw httpError(res.status,", js)       # other HTTP → its code
+        body = _fn_body(js, "async function durableLogout")
+        # a 401 means the session is already gone: terminal SUCCESS. The warning +
+        # paused form are reserved for a genuine non-401 failure.
+        self.assertIn("e.status === 401", body)
+        # the retry warning is raised ONLY inside the non-401 guard, so a 401 skips
+        # it and falls through to re-enable the login form (no dead-lock).
+        self.assertLess(body.index("e.status === 401"),
+                        body.index('show("cl-logout-error", true)'))
+        self.assertEqual(body.count('show("cl-logout-error", true)'), 1)
+        # the success fall-through always re-enables the form.
+        self.assertIn("setCloudLoginBusy(false)", body)
 
 
 if __name__ == "__main__":

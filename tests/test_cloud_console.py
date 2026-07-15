@@ -633,25 +633,44 @@ class CloudWebappShellTests(unittest.TestCase):
     def test_e7_map_calibration_console_present(self) -> None:
         html = self.client.get("/").text
         js = self.client.get("/app.js").text
+        module = self.client.get("/map_calibration.js").text
         # the map tab + panel + mount exist (owner calibration + overlay live here)
         for marker in ('data-panel="map"', 'id="panel-map"', 'id="map-mount"'):
             self.assertIn(marker, html, marker)
-        # an INDEPENDENT JS transform consumer (fit + forward) with the frozen
-        # projection constants — the console refits from points (§9 single-source).
-        self.assertIn("function mcFit", js)
-        self.assertIn("function mcForward", js)
-        self.assertIn("111320.0", js)
-        self.assertIn("110574.0", js)
-        # live RMS while placing pins, upload, and save all wired.
-        self.assertIn("function refreshMap", js)
-        self.assertIn("function updateRms", js)
-        self.assertIn("function uploadMap", js)
+        # The transform is the SHARED production module, loaded before app.js —
+        # the SAME file the Node conformance harness runs against the frozen
+        # vectors (real test, not a grep). The console consumes it via IgniMapCal.
+        self.assertIn('src="map_calibration.js"', html)
+        self.assertLess(html.index('src="map_calibration.js"'),
+                        html.index('src="app.js"'))
+        for fn in ("function mcFit", "function mcForward", "function mcInverse",
+                   "function mcClampToImage"):
+            self.assertIn(fn, module, fn)
+        self.assertIn("110574.0", module)
+        self.assertIn("111320.0", module)
+        self.assertIn("IgniMapCal", js)               # app.js consumes the module
+        # the module is PURE transform — it never fetches (single-source of math).
+        self.assertNotIn("fetch(", module)
+        # UX fixes: drag clamps to the ACTUAL image extent (not 65535), and a
+        # lat/lng edit REDRAWS the overlay (not only the RMS number).
+        self.assertIn("mcClampToImage(p.px, p.py, mapState.w, mapState.h)", js)
+        drag = _fn_body(js, "function startPinDrag")
+        self.assertNotIn("65535", drag)
+        cal_row = _fn_body(js, "function renderCalList")
+        self.assertIn("redrawOverlay(); updateRms();", cal_row)
+        # live RMS, upload, save, and the node registry management are all wired.
+        for fn in ("function refreshMap", "function updateRms", "function uploadMap",
+                   "function buildNodeRegistry", "function saveNode",
+                   "function startNodePick", "function collectNodeMarkers"):
+            self.assertIn(fn, js, fn)
         self.assertIn("/map/calibration", js)
+        self.assertIn("/nodes/registry/", js)
         # the binary map upload rides the SINGLE fetch path (rawBody option), so
         # E7 adds NO second fetch(); and no SVG namespace URL / createElementNS.
         self.assertIn("rawBody", js)
         self.assertEqual(js.count("await fetch("), 1)
         self.assertNotIn("createElementNS", js)
+        self.assertNotIn("createElementNS", module)
 
     # ── E6-follow-up-5: an expired/revoked-session logout must not dead-lock ──
     def test_durable_logout_treats_401_as_terminal_success(self) -> None:

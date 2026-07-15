@@ -422,3 +422,9 @@ html, body {
 .cal-rms { margin-top: 10px; font-family: var(--ig-font-mono); font-size: 13px; }
 .cal-rms.ok { color: var(--ig-ok); }
 .cal-rms.bad { color: var(--ig-warn); }
+
+/* E7-follow-up §15 — node deployment registry rows. */
+.node-reg-list { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.node-reg-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.node-reg-row .input { margin-top: 0; }
+.node-reg-row .input:not(.mono) { min-width: 96px; flex: 1 1 96px; }

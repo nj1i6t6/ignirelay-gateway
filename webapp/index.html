@@ -299,6 +299,10 @@
 <!-- Join-QR posters are issued ONLY by the CLI at field-add / staff-token-rotate
      (§4.1); the join secret has no HTTP read-back (§12.4). No web QR overlay. -->
 
+<!-- The map-calibration transform is the shared production module (E7); it MUST
+     load before app.js, which consumes IgniMapCal. The Node conformance harness
+     runs this same file against the frozen vectors. -->
+<script src="map_calibration.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

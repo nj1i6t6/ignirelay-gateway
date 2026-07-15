@@ -33,9 +33,12 @@ CLOUD_VERSION = "cloud-v1"
 SESSION_COOKIE = "ig_cloud_session"
 CLOUD_JOIN_HKDF_INFO = b"ignirelay/cloud-join/v1"
 JOIN_REPLAY_WINDOW_MS = 48 * 60 * 60 * 1000
+_MAP_MAX_UPLOAD_BYTES = 8 * 1024 * 1024        # §10.1 hard cap on the raw upload
+_MAP_MAX_DECODE_PIXELS = 64_000_000            # decompression-bomb ceiling (§10.1)
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_WEBAPP = _REPO_ROOT / "webapp"
 _FID_RE = __import__("re").compile(r"^[0-9a-f]{32}$")
+_NODE_API_RE = __import__("re").compile(r"^node-(\d+)$")
 
 
 # ── app factory ──────────────────────────────────────────────────────────────
@@ -465,17 +468,20 @@ def _register_routes(app: FastAPI) -> None:
         if ctype not in ("image/png", "image/jpeg"):
             raise ApiError(415, "unsupported_media_type",
                            "Content-Type must be image/png or image/jpeg")
-        raw = await request.body()
-        if len(raw) > 8 * 1024 * 1024:            # §10.1: ≤ 8 MB in
-            raise ApiError(413, "payload_too_large", "map must be ≤ 8 MB")
-        if not raw:
-            raise ApiError(400, "bad_request", "empty body")
         conn = _open_db(request)
         try:
-            # Authenticate BEFORE the Pillow re-encode: owner-only mutation
-            # (archived ⇒ 403 field_closed), so no unauthenticated caller can
-            # spend the server's CPU decoding an image.
+            # AUTHENTICATE BEFORE READING THE BODY (E7-follow-up upload hardening):
+            # owner-only mutation (archived ⇒ 403 field_closed). An unauthenticated
+            # / non-owner caller must never get us to buffer their upload or spend
+            # Pillow CPU — cookie/header auth reads no body, so it runs first.
             _require_field_role(request, conn, fid, owner_only=True, mutation=True)
+            # STREAMING bounded read: accumulate chunks and abort at the 8 MiB hard
+            # cap. This holds with NO Content-Length or a chunked body — we never
+            # materialise more than the cap, so a lying/absent length cannot bypass
+            # the limit (§10.1).
+            raw = await _read_capped_body(request, _MAP_MAX_UPLOAD_BYTES)
+            if not raw:
+                raise ApiError(400, "bad_request", "empty body")
             out, width, height, out_ctype = _reencode_map_image(raw, ctype)
             sha = hashlib.sha256(out).hexdigest()
             now = _now_ms()
@@ -649,6 +655,53 @@ def _register_routes(app: FastAPI) -> None:
             conn.close()
         return {"nodes": rows, "total": len(rows), "now_ms": now}
 
+    # ── node deployment registry (E7-follow-up §15, cloud-api-v1-2) ───────────
+    @app.get("/api/v1/fields/{fid}/nodes/registry")
+    async def node_registry(fid: str, request: Request):  # noqa: ANN202
+        cfg: GatewayConfig = request.app.state.config
+        now = _now_ms()
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)     # session owner/staff
+            view = _node_registry_view(conn, cfg, fid, now)
+        finally:
+            conn.close()
+        return {"nodes": view, "total": len(view), "now_ms": now}
+
+    @app.put("/api/v1/fields/{fid}/nodes/registry/{node_id}")
+    async def put_node(fid: str, node_id: str, request: Request):  # noqa: ANN202
+        cfg: GatewayConfig = request.app.state.config
+        nid = _parse_int(node_id, "node_id", minimum=1, maximum=65535)
+        body = await _json_object(request)
+        name, lat, lng, acc = _validate_node_body(body)
+        now = _now_ms()
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid, owner_only=True, mutation=True)
+            cloudstore.upsert_field_node(
+                conn, fid, nid, display_name=name, install_lat_e7=lat,
+                install_lng_e7=lng, install_accuracy_m=acc, now_ms=now)
+            view = _node_registry_view(conn, cfg, fid, now)
+        finally:
+            conn.close()
+        for entry in view:
+            if entry["node_id"] == nid:
+                return entry
+        raise ApiError(500, "internal", "node not found after upsert")
+
+    @app.delete("/api/v1/fields/{fid}/nodes/registry/{node_id}")
+    async def delete_node(fid: str, node_id: str, request: Request):  # noqa: ANN202
+        nid = _parse_int(node_id, "node_id", minimum=1, maximum=65535)
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid, owner_only=True, mutation=True)
+            ok = cloudstore.delete_field_node(conn, fid, nid)
+        finally:
+            conn.close()
+        if not ok:
+            raise ApiError(404, "not_found")
+        return Response(status_code=204)
+
     @app.get("/api/v1/fields/{fid}/export.csv")
     async def export_csv(fid: str, request: Request):  # noqa: ANN202
         type_, priority, since_ms = _common_filters(request.query_params)
@@ -742,6 +795,7 @@ def _register_routes(app: FastAPI) -> None:
             broadcasts = cloudstore.admin_broadcasts(conn, fid, now)
             map_block = _map_meta_block(conn, fid)
             calib_block = _calibration_block(conn, fid)
+            node_markers = _bundle_nodes(conn, fid)
         finally:
             conn.close()
         body = {
@@ -755,6 +809,11 @@ def _register_routes(app: FastAPI) -> None:
             # ride the stable ETag content, so an update yields a fresh ETag.
             "map": map_block,
             "calibration": calib_block,
+            # E7-follow-up §10.4 additive (cloud-api-v1-2): the field's REGISTERED
+            # deployment nodes with their AUTHORITATIVE fixed install coordinates,
+            # so the App overlay draws node markers from real positions — never
+            # from a person/SOS/guessed coordinate (§15.7). `[]` when none.
+            "nodes": node_markers,
             "admin_broadcasts": broadcasts,
             # §10.4: the app-bundle is the ONE authorized full-key delivery path
             # (the App is the intended holder; over TLS, to an authenticated
@@ -854,6 +913,114 @@ def _calibration_block(conn, fid: str) -> Optional[dict]:
     return {"control_points": json.loads(row["control_points_json"])}
 
 
+def _health_block(h: Optional[dict]) -> Optional[dict]:
+    """The HEARTBEAT-derived health sub-object for a merged node (§15.5), or None
+    when the node has never sent a heartbeat (§15.6 never-seen)."""
+    if h is None:
+        return None
+    return {"last_heartbeat_ms": h["last_heartbeat_ms"], "battery": h["battery"],
+            "solar": h["solar"], "uptime_h": h["uptime_h"],
+            "queue_depth": h["queue_depth"], "storage_pct": h["storage_pct"],
+            "fw": h["fw"], "stale": h["stale"]}
+
+
+def _parse_node_api_id(api_id: Optional[str]) -> Optional[int]:
+    """`node-{N}` → N (1..65535), else None. An unregistered heartbeat node whose
+    `source_node_id` is not `node-<u16>` (e.g. a mule/author id) has no node_id."""
+    m = _NODE_API_RE.match(api_id or "")
+    if not m:
+        return None
+    v = int(m.group(1))
+    return v if 1 <= v <= 65535 else None
+
+
+def _node_registry_view(conn, cfg: GatewayConfig, fid: str,
+                        now_ms: int) -> list[dict]:
+    """The MERGED node deployment model (§15.5): every REGISTERED node — its
+    authoritative fixed install coordinate — joined to its latest-HEARTBEAT
+    health on the canonical id `node-{node_id}`. A registered node that has never
+    sent a heartbeat still appears with `health:null`, `never_seen:true` (§15.6),
+    so it can be drawn on the deployment map. Every UNREGISTERED node that HAS
+    sent a heartbeat is listed too (health only) but carries NO install
+    coordinate — the map never fabricates a position for it (§15.7). Registered
+    first (by node_id ASC), then unregistered (by api id ASC)."""
+    registered = cloudstore.list_field_nodes(conn, fid)
+    health_rows = apistore.nodes(
+        conn, now_ms, heartbeat_interval_ms=cfg.node_heartbeat_interval_ms,
+        stale_factor=cfg.node_stale_factor, field_id_hex=fid)
+    health_by_id = {h["node_id"]: h for h in health_rows}
+    out: list[dict] = []
+    for r in registered:
+        api_id = cloudstore.node_api_id(r["node_id"])
+        h = health_by_id.pop(api_id, None)
+        mappable = (r["install_lat_e7"] is not None
+                    and r["install_lng_e7"] is not None)
+        out.append({
+            "node_id": r["node_id"], "api_id": api_id,
+            "display_name": r["display_name"],
+            "install_lat_e7": r["install_lat_e7"],
+            "install_lng_e7": r["install_lng_e7"],
+            "install_accuracy_m": r["install_accuracy_m"],
+            "registered": True, "mappable": mappable,
+            "never_seen": h is None, "health": _health_block(h),
+            "updated_ms": r["updated_ms"],
+        })
+    for api_id in sorted(health_by_id):
+        out.append({
+            "node_id": _parse_node_api_id(api_id), "api_id": api_id,
+            "display_name": None, "install_lat_e7": None, "install_lng_e7": None,
+            "install_accuracy_m": None, "registered": False, "mappable": False,
+            "never_seen": False, "health": _health_block(health_by_id[api_id]),
+            "updated_ms": None,
+        })
+    return out
+
+
+def _validate_node_body(body: dict) -> tuple:
+    """§15.3 node-registry PUT body validation. Returns
+    (display_name, install_lat_e7, install_lng_e7, install_accuracy_m) with every
+    value already range-checked, or raises `ApiError(400)`. The coordinate is
+    all-or-nothing (lat without lng is meaningless); accuracy is optional."""
+    def _int_in(v, lo, hi) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+    name = body.get("display_name")
+    if name is not None and (not isinstance(name, str) or len(name) > 64):
+        raise ApiError(400, "bad_request", "display_name must be ≤ 64 chars")
+    lat = body.get("install_lat_e7")
+    lng = body.get("install_lng_e7")
+    acc = body.get("install_accuracy_m")
+    if lat is not None and not _int_in(lat, -900000000, 900000000):
+        raise ApiError(400, "bad_request", "install_lat_e7 out of range")
+    if lng is not None and not _int_in(lng, -1800000000, 1800000000):
+        raise ApiError(400, "bad_request", "install_lng_e7 out of range")
+    if acc is not None and not _int_in(acc, 0, 100000):
+        raise ApiError(400, "bad_request", "install_accuracy_m out of range")
+    if (lat is None) != (lng is None):
+        raise ApiError(400, "bad_request",
+                       "install_lat_e7 and install_lng_e7 must be set together")
+    return name, lat, lng, acc
+
+
+def _bundle_nodes(conn, fid: str) -> list[dict]:
+    """The member-downlink node list (§10.4 additive, cloud-api-v1-2): every
+    REGISTERED node that has an authoritative install coordinate, as the fixed
+    deployment markers the App overlay draws. Only the fixed position + label
+    ride the bundle — health/never-seen is an owner/staff console concern and is
+    NOT delivered to members. A node without a coordinate is omitted (not
+    mappable). A node's install location is fixed infrastructure already broadcast
+    locally over GATT HELLO 11/12/13 — it is not PII (§12.2)."""
+    out = []
+    for r in cloudstore.list_field_nodes(conn, fid):
+        if r["install_lat_e7"] is None or r["install_lng_e7"] is None:
+            continue
+        out.append({"node_id": r["node_id"], "display_name": r["display_name"],
+                    "install_lat_e7": r["install_lat_e7"],
+                    "install_lng_e7": r["install_lng_e7"],
+                    "install_accuracy_m": r["install_accuracy_m"]})
+    return out
+
+
 def _calibration_full_response(points: list, updated_ms: int) -> dict:
     """The PUT/GET /map/calibration response: control points PLUS the recomputed
     DISPLAY fit summary (rms_px/rms_m/scale). The summary is recomputed on demand
@@ -869,24 +1036,64 @@ def _calibration_full_response(points: list, updated_ms: int) -> dict:
     }
 
 
+async def _read_capped_body(request: Request, cap: int) -> bytes:
+    """Stream the request body, aborting with `413` as soon as it exceeds `cap`
+    bytes — WITHOUT ever buffering the whole thing. Bounds memory even when the
+    client sends no Content-Length or a chunked body whose declared length lies
+    (E7-follow-up upload hardening §10.1)."""
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > cap:
+            raise ApiError(413, "payload_too_large", "map must be ≤ 8 MiB")
+    return bytes(buf)
+
+
 def _reencode_map_image(raw: bytes, declared_type: str) -> tuple[bytes, int, int, str]:
-    """Re-encode an uploaded map (§10.1): downscale so the longest edge ≤ 4096 px
-    (preserve aspect), STRIP all metadata (EXIF on a photographed paper map may
-    carry the photographer's GPS position), output PNG or JPEG matching the input
-    class. Returns (out_bytes, width, height, out_content_type). Pillow is
-    imported HERE — cloud form only (附錄 F); the LAN form never reaches this
-    path. A non-decodable body → 415."""
+    """Re-encode an uploaded map (§10.1): validate the ACTUAL decoded format
+    matches the declared Content-Type, reject decompression bombs, downscale so
+    the longest edge ≤ 4096 px (preserve aspect), STRIP all metadata (EXIF on a
+    photographed paper map may carry the photographer's GPS position), output PNG
+    or JPEG matching the declared class. Returns (out_bytes, width, height,
+    out_content_type). Pillow is imported HERE — cloud form only (附錄 F); the LAN
+    form never reaches this path. A non-decodable body → 415; a decompression
+    bomb → 413; a format that disagrees with the declared MIME → 415."""
     import io
+    import warnings
 
     from PIL import Image
 
+    # Cap the DECODED pixel count so a small, highly compressible file cannot
+    # expand into gigabytes of raster (a decompression bomb). A legitimate map is
+    # far under this (a 8000×6000 photo = 48 Mpx); the cap sits above that and
+    # below the pathological (e.g. a 9000×9000 solid PNG = 81 Mpx). Warnings are
+    # promoted to errors so the "> MAX" warning band is refused too, not just the
+    # "> 2×MAX" hard error.
+    Image.MAX_IMAGE_PIXELS = _MAP_MAX_DECODE_PIXELS
     try:
-        img = Image.open(io.BytesIO(raw))
-        img.load()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            img = Image.open(io.BytesIO(raw))
+            img.load()
+    except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+        raise ApiError(413, "payload_too_large", "image dimensions too large")
+    except ApiError:
+        raise
     except Exception:
         raise ApiError(415, "unsupported_media_type", "not a decodable image")
 
+    # The decoded format MUST match the declared Content-Type — a JPEG mislabelled
+    # image/png (or vice-versa), or any other container, is refused (§10.1 forged
+    # format check). Pillow's `format` is the sniffed container, not the header.
+    fmt = (img.format or "").upper()
     to_png = declared_type == "image/png"
+    if to_png and fmt != "PNG":
+        raise ApiError(415, "unsupported_media_type",
+                       "declared image/png but content is not PNG")
+    if not to_png and fmt not in ("JPEG", "JPG", "MPO"):
+        raise ApiError(415, "unsupported_media_type",
+                       "declared image/jpeg but content is not JPEG")
+
     w, h = img.size
     longest = max(w, h)
     if longest > 4096:

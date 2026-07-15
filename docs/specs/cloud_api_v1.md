@@ -1,13 +1,20 @@
 # IgniRelay Cloud Field Service — HTTP API v1 (NORMATIVE DRAFT — E1)
 
-> **Contract revision:** `cloud-api-v1-1`
+> **Contract revision:** `cloud-api-v1-2` (was `cloud-api-v1-1`; §15 node
+> deployment registry added additively under Owner G6 authority — E7-follow-up,
+> 2026-07-15). The bump is **purely additive**: it adds a service-layer read
+> model + owner CRUD and one additive app-bundle key (`nodes`). It changes NO
+> existing endpoint, response key, or semantic, and touches **no** wire / GATT /
+> provisioning byte — those frozen contracts are unchanged (Stage E invariant 1).
 > **Stage:** E1 (cloud contract freeze draft). Depends on C1
 > (`docs/API_V1.md` rev `gateway-api-v1-1`, frozen) and the App-repo frozen wire
-> contracts (`envelope_v2_spec_2026-05-13.md` §21, `lora_wire_v1.md`).
+> contracts (`envelope_v2_spec_2026-05-13.md` §21, `lora_wire_v1.md`,
+> `node_provisioning_v1.md`, `app_node_gatt_v1.md`).
 > **Status:** READY-FOR-REVIEW — awaiting Owner / Codex sign-off. Once signed
 > off this file becomes a **frozen contract** (MASTER_EXECUTION_PLAN 附錄 B;
 > changes then follow G6: Owner approval → revision bump → dependent tasks
-> re-scheduled). Nothing in this draft is implemented yet; E3 implements it.
+> re-scheduled). E3 implements §1–§13; E7 implements §10 map/calibration and §15
+> node registry.
 > **Authority:** single normative source for the cloud (VPS, multi-field) HTTP
 > surface. The frozen wire specs in `IgniRelay/docs/specs/` outrank everything
 > for on-the-air/envelope bytes; `docs/API_V1.md` stays authoritative for the
@@ -554,6 +561,9 @@ The member downlink (E4 polls this, foreground-only, interval ≥ 60 s).
   "map": { "sha256": "…", "width": …, "height": …, "content_type": "…",
            "updated_ms": … },
   "calibration": { "control_points": [ … ] },
+  "nodes": [ { "node_id": 7, "display_name": "南口閘",
+               "install_lat_e7": 250339805, "install_lng_e7": 1215654177,
+               "install_accuracy_m": 8 } ],
   "admin_broadcasts": [ { "envelope_b64": "<b64>", "event_id": "<hex32>",
                           "first_seen_ms": … } ],
   "ecare": { "base_url": null, "api_key": null },
@@ -567,6 +577,15 @@ The member downlink (E4 polls this, foreground-only, interval ≥ 60 s).
   affected by either value.
 - `map`/`calibration` are `null` when unset; `calibration` carries **control
   points only** (§10.3 single-source rule — the App refits locally).
+- `nodes` (additive, `cloud-api-v1-2`) = the field's **registered** deployment
+  nodes that have an authoritative fixed install coordinate (§15), each as
+  `{node_id, display_name, install_lat_e7, install_lng_e7, install_accuracy_m}`.
+  `[]` when the field has no registered/positioned nodes. The App overlay draws
+  node markers from these coordinates ONLY — never from a person / SOS / guessed
+  position (§15.7). Health (battery/online/…) is an owner-console concern and is
+  **not** delivered to members; only the fixed position + label ride the bundle.
+  A node's install location is fixed infrastructure already broadcast locally
+  over GATT HELLO 11/12/13 (`app_node_gatt_v1.md` §3) — it is not PII (§12.2).
 - `admin_broadcasts` = the newest ≤ 50 stored `ADMIN_BROADCAST` events of
   this field that are within their own envelope TTL, ordered
   `first_seen_ms ASC`, each as the **original envelope bytes** (b64). The App
@@ -583,6 +602,98 @@ The member downlink (E4 polls this, foreground-only, interval ≥ 60 s).
   entry point entirely (EC-1).
 - ETag semantics: response carries `ETag` over the bundle content;
   `If-None-Match` → `304` so 60-second polling is cheap.
+
+---
+
+## §15 Node deployment registry (`cloud-api-v1-2`, additive, Owner G6)
+
+**Authority & scope.** Added under Owner G6 authorisation (E7-follow-up,
+2026-07-15). This section is **purely additive service-layer state**: a cloud
+read model + owner CRUD so a field owner can pin each installed node's
+authoritative fixed position and the console/App can draw a deployment map. It
+**changes no wire, GATT, provisioning, or compact-payload byte** — LORA-WIRE v1,
+EventEnvelope v3, `node_provisioning_v1.md`, and `app_node_gatt_v1.md` frozen
+fields are untouched (Stage E invariant 1). The registry is populated
+operationally (owner console / Stage-D deploy tool), not from any envelope.
+
+**Deployment-coordinate design (with Stage D).** A node does **not** carry GPS
+and does **not** report its position over LoRa. Instead, at install time an
+administrator captures the node's fixed coordinate standing beside it (phone GPS
+or a map pick). The **same** triple —
+`install_lat_e7` / `install_lng_e7` / `install_accuracy_m` — is written to
+(a) the node's USB provisioning JSON (`node_provisioning_v1.md` §2/§3, persisted
+on the node and echoed in GATT HELLO fields 11/12/13 — `app_node_gatt_v1.md`
+§3), **and** (b) this cloud registry. Real-hardware USB write, node persistence,
+and three-way parity (node config ↔ GATT HELLO 11/12/13 ↔ cloud registry) are a
+**Stage D USER-GATE** obligation (MASTER_EXECUTION_PLAN Stage D); E7 provides
+only the cloud registry half and never claims the hardware path is verified.
+
+### 15.1 Registry row
+
+| Field | Type | Notes |
+|---|---|---|
+| `node_id` | u16, `1..65535` | The LoRa `src_node` (`lora_wire_v1.md` §3 / `node_provisioning_v1.md` §2). Unique per field. `0` is reserved. |
+| `api_id` | string | Canonical read id `node-{node_id}` — **MUST** equal the HEARTBEAT `source_node_id` (`docs/API_V1.md` §8.7 `node-<src_node>`), so health joins the registry. Derived, not stored. |
+| `display_name` | string ≤ 64 \| null | Human-readable deploy label (e.g. 「南口閘」). Non-secret. |
+| `install_lat_e7` / `install_lng_e7` | sint32 ×1e7 \| null | Fixed install coordinate. `\|lat_e7\| ≤ 900000000`, `\|lng_e7\| ≤ 1800000000`. Set together or both null. |
+| `install_accuracy_m` | u32 (`0..100000`) \| null | Horizontal accuracy of the install coordinate. |
+| `updated_ms` | epoch-ms | Last upsert. |
+
+A node **may** be registered before its coordinate is captured (`install_*`
+null) — it then shows in the health/registry list but is **not mappable**.
+
+### 15.2 `GET /api/v1/fields/{fid}/nodes/registry` (session, owner/staff)
+
+The **merged deployment read model**. Response
+`{"nodes":[ <merged node> … ],"total":n,"now_ms":…}`, where each merged node is:
+
+```json
+{ "node_id": 7, "api_id": "node-7", "display_name": "南口閘",
+  "install_lat_e7": 250339805, "install_lng_e7": 1215654177,
+  "install_accuracy_m": 8, "registered": true, "mappable": true,
+  "never_seen": false, "updated_ms": …,
+  "health": { "last_heartbeat_ms": …, "battery": 78, "solar": 12,
+              "uptime_h": 36, "queue_depth": 0, "storage_pct": 4, "fw": 10003,
+              "stale": false } }
+```
+
+Merge rules (normative):
+
+1. Every **registered** node is joined to its latest HEARTBEAT health on `api_id`
+   == `source_node_id` (the §8.7 derivation). `health` is the §8.7 sub-object.
+2. A registered node that has **never** sent a heartbeat still appears, with
+   `health: null`, `never_seen: true` — so it can be drawn on the deployment map
+   from its stored install coordinate.
+3. A node that has sent heartbeats but is **not** registered appears too, with
+   `registered: false`, `install_* : null`, `never_seen: false` — it is listed
+   for the health view but is **NOT mappable**; the map never fabricates a
+   position for it. `node_id` is the parsed `node-<u16>` id or `null`.
+4. Ordering: registered nodes by `node_id` ASC, then unregistered by `api_id`.
+
+Member tokens on this path → `401` (no member read API, §9.6). `archived`
+fields: staff → `403` (owner-only reads, §4).
+
+### 15.3 `PUT /api/v1/fields/{fid}/nodes/registry/{node_id}` (session, **owner only**)
+
+Upsert one node. `node_id` in the path must be `1..65535` (else `400`). Body any
+subset of `{"display_name":…, "install_lat_e7":…, "install_lng_e7":…,
+"install_accuracy_m":…}` with §15.1 ranges; `install_lat_e7` and
+`install_lng_e7` must be supplied **together** (a lone coordinate → `400`).
+Response: the merged §15.2 node object for `node_id`. Owner-only mutation;
+`archived` → `403 field_closed` (§4).
+
+### 15.4 `DELETE /api/v1/fields/{fid}/nodes/registry/{node_id}` (session, **owner only**)
+
+Retire/delete the registry row → `204`. `404` when the node is not registered.
+Owner-only mutation; `archived` → `403 field_closed`. Deleting a registry row
+does not touch stored HEARTBEAT events — the node reverts to "unregistered
+heartbeat" (health-only, not mappable) if it is still reporting.
+
+### 15.5 Cross-field isolation
+
+Every registry query and mutation is scoped to the path `{fid}`; a session with
+no binding for `{fid}` → `403`, and rows never cross `field_id_hex`. A node with
+the same `node_id` in two fields is two independent rows.
 
 ---
 
@@ -716,6 +827,19 @@ not a tuning knob.
 
 ## Changelog
 
+- `cloud-api-v1-2` (E7-follow-up, 2026-07-15; Owner G6) — **additive** node
+  deployment registry (§15): service-layer per-field node rows
+  (`node_id` u16 / `display_name` / `install_lat_e7·lng_e7·accuracy_m` /
+  `updated_ms`; canonical `api_id = node-{node_id}` == the §8.7 heartbeat
+  `source_node_id`), owner CRUD
+  (`PUT`/`DELETE /nodes/registry/{node_id}`), a merged owner/staff read model
+  (`GET /nodes/registry`) that joins registry install coordinates to §8.7
+  HEARTBEAT health — registered-but-never-seen shows with `health:null`
+  `never_seen:true`, unregistered-heartbeat shows health-only and non-mappable
+  — and one additive app-bundle key `nodes` (registered positioned nodes only,
+  §10.4) for the App overlay. No existing endpoint/key/semantic changed; no
+  wire / GATT / provisioning / compact-payload byte touched. Real USB write +
+  node persistence + three-way parity remain a Stage D USER-GATE.
 - `cloud-api-v1-1` (E1 draft) — initial cloud multi-field contract: lifecycle
   (created/active/closed/archived + transitions), field-add flow, roles
   (owner/staff/member; console-staff vs roster-staff), join + `join_mac` +

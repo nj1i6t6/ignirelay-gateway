@@ -100,6 +100,26 @@ def init_cloud_schema(conn: sqlite3.Connection) -> None:
             control_points_json TEXT NOT NULL,
             updated_ms INTEGER NOT NULL
         );
+        -- E7-follow-up §15 (cloud-api-v1-2, Owner G6): a SERVICE-LAYER node
+        -- deployment registry. Owner records each installed node's AUTHORITATIVE
+        -- fixed install coordinate (captured beside the node with phone GPS / a
+        -- map pick — the SAME triple that Stage D writes to USB provisioning +
+        -- GATT HELLO 11/12/13). This touches NO wire/GATT/provisioning byte: the
+        -- registry is a cloud read model only. `node_id` is the u16 LoRa
+        -- `src_node` (1..65535); the canonical API id is `node-{node_id}`, which
+        -- MUST equal the heartbeat `source_node_id` so the health merge joins.
+        -- install_* are nullable (a node may be registered before its coordinate
+        -- is captured — it just is not mappable until then).
+        CREATE TABLE IF NOT EXISTS field_nodes (
+            field_id_hex TEXT NOT NULL,
+            node_id INTEGER NOT NULL,
+            display_name TEXT,
+            install_lat_e7 INTEGER,
+            install_lng_e7 INTEGER,
+            install_accuracy_m INTEGER,
+            updated_ms INTEGER NOT NULL,
+            PRIMARY KEY (field_id_hex, node_id)
+        );
         """
     )
     # sos_acks: add the field dimension (§9 delta 4). Additive; LAN acks NULL.
@@ -303,6 +323,69 @@ def get_field_calibration(conn: sqlite3.Connection,
         "SELECT control_points_json, updated_ms FROM field_calibrations "
         "WHERE field_id_hex = ?", (field_id_hex,)).fetchone()
     return dict(r) if r else None
+
+
+# ── node deployment registry (E7-follow-up §15, cloud-api-v1-2) ───────────────
+def node_api_id(node_id: int) -> str:
+    """The canonical read-model id for a node: ``node-{node_id}`` (API_V1.md
+    §8.7 `node-<src_node>`). This is the key that joins the registry's fixed
+    install coordinate to the HEARTBEAT-derived health (`source_node_id`)."""
+    return f"node-{node_id}"
+
+
+def upsert_field_node(conn: sqlite3.Connection, field_id_hex: str, node_id: int,
+                      *, display_name: Optional[str],
+                      install_lat_e7: Optional[int],
+                      install_lng_e7: Optional[int],
+                      install_accuracy_m: Optional[int], now_ms: int) -> None:
+    """Owner upsert of one node registry row (§15). The caller (cloud.py
+    `put_node`) has already range-validated node_id (1..65535) and the coordinate
+    triple — this only persists. install_* may be None (registered before a
+    coordinate is captured — not mappable yet, health still shows)."""
+    conn.execute(
+        "INSERT INTO field_nodes (field_id_hex, node_id, display_name, "
+        "install_lat_e7, install_lng_e7, install_accuracy_m, updated_ms) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(field_id_hex, node_id) DO UPDATE SET "
+        "display_name=excluded.display_name, "
+        "install_lat_e7=excluded.install_lat_e7, "
+        "install_lng_e7=excluded.install_lng_e7, "
+        "install_accuracy_m=excluded.install_accuracy_m, "
+        "updated_ms=excluded.updated_ms",
+        (field_id_hex, node_id, display_name, install_lat_e7, install_lng_e7,
+         install_accuracy_m, now_ms),
+    )
+    conn.commit()
+
+
+def get_field_node(conn: sqlite3.Connection, field_id_hex: str,
+                   node_id: int) -> Optional[dict]:
+    r = conn.execute(
+        "SELECT node_id, display_name, install_lat_e7, install_lng_e7, "
+        "install_accuracy_m, updated_ms FROM field_nodes "
+        "WHERE field_id_hex = ? AND node_id = ?",
+        (field_id_hex, node_id)).fetchone()
+    return dict(r) if r else None
+
+
+def list_field_nodes(conn: sqlite3.Connection, field_id_hex: str) -> list[dict]:
+    """Every registered node for a field, ordered by node_id. Field-scoped — a
+    query never crosses `field_id_hex`, so cross-field reads return nothing."""
+    rows = conn.execute(
+        "SELECT node_id, display_name, install_lat_e7, install_lng_e7, "
+        "install_accuracy_m, updated_ms FROM field_nodes WHERE field_id_hex = ? "
+        "ORDER BY node_id ASC", (field_id_hex,))
+    return [dict(r) for r in rows]
+
+
+def delete_field_node(conn: sqlite3.Connection, field_id_hex: str,
+                      node_id: int) -> bool:
+    """Retire/delete one registry row (§15, owner). Returns False if absent."""
+    cur = conn.execute(
+        "DELETE FROM field_nodes WHERE field_id_hex = ? AND node_id = ?",
+        (field_id_hex, node_id))
+    conn.commit()
+    return cur.rowcount > 0
 
 
 # ── accounts / bindings / sessions ───────────────────────────────────────────

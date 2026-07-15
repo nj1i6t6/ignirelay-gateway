@@ -929,75 +929,28 @@ function clearAllPanels() {
  * one docs/specs/map_calibration_v1_vectors.json. Refits from control POINTS
  * only (§9 single-source); never consumes fitted coefficients. Projected pixels
  * are display-only (§1.5) — never written to any wire/DB path. */
-let mapState = { hasMap: false, w: 0, h: 0, sha: null, points: [], markers: [] };
+let mapState = { hasMap: false, w: 0, h: 0, sha: null, points: [], markers: [], nodes: [] };
 
-function mcWrapLngDelta(d) { while (d > 180) d -= 360; while (d <= -180) d += 360; return d; }
-
-// Full validation + fit (spec §7 order); sums sequential in index order.
-function mcFit(points) {
-  const n = points.length;
-  if (n < 2) return { ok: false, reason: "too-few-points" };
-  if (n > 10) return { ok: false, reason: "too-many-points" };
-  for (const p of points) {
-    if (![p.px, p.py, p.lat, p.lng].every(Number.isFinite)) {
-      return { ok: false, reason: "invalid-coordinate" };
-    }
-    if (Math.abs(p.lat) > 85 || Math.abs(p.lng) > 180) return { ok: false, reason: "invalid-coordinate" };
-    if (p.px < 0 || p.px > 65535 || p.py < 0 || p.py > 65535) return { ok: false, reason: "invalid-coordinate" };
-  }
-  const lat0 = points[0].lat, lng0 = points[0].lng, cos0 = Math.cos(lat0 * Math.PI / 180);
-  const g = points.map((p) => ({ e: mcWrapLngDelta(p.lng - lng0) * 111320.0 * cos0, n: (p.lat - lat0) * 110574.0 }));
-  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
-    const ge = g[i].e - g[j].e, gn = g[i].n - g[j].n;
-    if (ge * ge + gn * gn < 0.0001) return { ok: false, reason: "coincident-points" };
-    const dpx = points[i].px - points[j].px, dpy = points[i].py - points[j].py;
-    if (dpx * dpx + dpy * dpy < 0.0001) return { ok: false, reason: "coincident-points" };
-  }
-  let sU = 0, sV = 0, sX = 0, sY = 0;
-  for (let i = 0; i < n; i++) { sU += g[i].e; sV += -g[i].n; sX += points[i].px; sY += points[i].py; }
-  const mU = sU / n, mV = sV / n, mX = sX / n, mY = sY / n;
-  let sSrc = 0, sDst = 0, pS = 0, qS = 0, sxu = 0, syv = 0, sxv = 0, syu = 0;
-  for (let i = 0; i < n; i++) {
-    const u = g[i].e - mU, v = -g[i].n - mV, x = points[i].px - mX, y = points[i].py - mY;
-    sSrc += u * u + v * v; sDst += x * x + y * y; pS += u * x + v * y; qS += u * y - v * x;
-    sxu += x * u; syv += y * v; sxv += x * v; syu += y * u;
-  }
-  const a = pS / sSrc, b = qS / sSrc;
-  const tx = mX - (a * mU - b * mV), ty = mY - (b * mU + a * mV);
-  const scale = Math.sqrt(a * a + b * b);
-  if (scale <= 1e-12) return { ok: false, reason: "degenerate-fit" };
-  if (n >= 3) {
-    const detM = sxu * syv - sxv * syu, rho = detM / (sSrc * sDst);
-    if (!(rho > 1e-9)) return { ok: false, reason: "mirror-detected" };
-  }
-  let sq = 0;
-  for (let i = 0; i < n; i++) {
-    const u = g[i].e, v = -g[i].n;
-    const rx = points[i].px - (a * u - b * v + tx), ry = points[i].py - (b * u + a * v + ty);
-    sq += rx * rx + ry * ry;
-  }
-  const rmsPx = Math.sqrt(sq / n);
-  return { ok: true, t: { lat0, lng0, a, b, tx, ty, scale }, rmsPx, rmsM: rmsPx / scale };
-}
-function mcForward(t, lat, lng) {
-  const e = mcWrapLngDelta(lng - t.lng0) * 111320.0 * Math.cos(t.lat0 * Math.PI / 180);
-  const nn = (lat - t.lat0) * 110574.0, u = e, v = -nn;
-  return { x: t.a * u - t.b * v + t.tx, y: t.b * u + t.a * v + t.ty };
-}
+// The calibration transform is the SHARED production module (map_calibration.js,
+// loaded before this script) — the SAME code the Node conformance harness runs
+// against the frozen vectors, so the console is proven equal to the App Dart +
+// cloud Python ends, not merely grepped.
+const { mcFit, mcForward, mcInverse, mcClampToImage } = IgniMapCal;
 
 async function refreshMap() {
   if (!MODE.cloud || !curFid) return;
   const g = fieldGuard();
-  let meta, sos, presence;
+  let meta, sos, presence, registry;
   try {
-    [meta, sos, presence] = await Promise.all([
+    [meta, sos, presence, registry] = await Promise.all([
       apiGet(apiBase()),
       apiGet(apiBase() + "/sos/active"),
       apiGet(apiBase() + "/presence"),
+      apiGet(apiBase() + "/nodes/registry"),
     ]);
   } catch (e) { return; }
   if (guardStale(g)) return;      // field switched mid-flight — discard
-  renderMapPanel(meta, sos, presence);
+  renderMapPanel(meta, sos, presence, registry);
 }
 
 function collectMarkers(sos, presence) {
@@ -1017,7 +970,23 @@ function collectMarkers(sos, presence) {
   return out;
 }
 
-function renderMapPanel(meta, sos, presence) {
+// Node markers are drawn ONLY from the registry's AUTHORITATIVE fixed install
+// coordinate (§15.7) — never inferred from people / SOS. A registered node with
+// no coordinate is not mappable and is skipped here.
+function collectNodeMarkers(registry) {
+  const out = [];
+  for (const nd of (registry && registry.nodes) || []) {
+    if (nd.install_lat_e7 != null && nd.install_lng_e7 != null) {
+      out.push({ lat: nd.install_lat_e7 / 1e7, lng: nd.install_lng_e7 / 1e7,
+                 kind: "node",
+                 unc: nd.install_accuracy_m != null ? nd.install_accuracy_m : null,
+                 stale: false });
+    }
+  }
+  return out;
+}
+
+function renderMapPanel(meta, sos, presence, registry) {
   const mount = byId("map-mount");
   if (!mount) return;
   clear(mount);
@@ -1028,20 +997,26 @@ function renderMapPanel(meta, sos, presence) {
                points: hasMap && meta.calibration
                  ? meta.calibration.control_points.map((p) => ({ px: +p.px, py: +p.py, lat: +p.lat, lng: +p.lng }))
                  : [],
-               markers: collectMarkers(sos, presence) };
+               markers: collectMarkers(sos, presence),
+               registry: registry || { nodes: [] },
+               pickNodeId: null };
   // Owner always sees the uploader (to set / replace the map); staff never.
   if (canEdit) mount.append(buildUploader(hasMap));
-  if (!hasMap) {
+  if (hasMap) {
+    show("map-empty", false);
+    show("map-mount", true);
+    mount.append(buildMapView());
+    if (canEdit) mount.append(buildCalibControls());
+    redrawOverlay();
+    updateRms();
+  } else {
     show("map-empty", !canEdit);       // owner sees the uploader instead of the note
-    show("map-mount", canEdit);
-    return;
+    show("map-mount", true);           // still show the node registry card below
   }
-  show("map-empty", false);
-  show("map-mount", true);
-  mount.append(buildMapView());
-  if (canEdit) mount.append(buildCalibControls());
-  redrawOverlay();
-  updateRms();
+  // Node deployment registry management + health (owner edit / staff read). It
+  // renders even without a map so an owner can register nodes early; map-pick of
+  // a coordinate needs a calibrated map (guarded inside).
+  mount.append(buildNodeRegistry());
 }
 
 function buildUploader(hasMap) {
@@ -1085,9 +1060,11 @@ function redrawOverlay() {
   let out = "";
   const fit = mcFit(mapState.points);
   // marker layer FIRST, pins on top for the owner; SOS markers last within the
-  // marker layer so a live SOS is never hidden under a person/node dot.
+  // marker layer so a live SOS is never hidden under a person/node dot. Node
+  // markers come from the registry's authoritative install coordinate (§15.7).
   if (fit.ok) {
-    const ordered = mapState.markers.slice().sort((a, b) => (a.kind === "sos") - (b.kind === "sos"));
+    const all = mapState.markers.concat(collectNodeMarkers(mapState.registry));
+    const ordered = all.slice().sort((a, b) => (a.kind === "sos") - (b.kind === "sos"));
     for (const m of ordered) {
       const q = mcForward(fit.t, m.lat, m.lng);
       const st = m.stale ? " stale" : "";
@@ -1129,8 +1106,11 @@ function startPinDrag(ev, i) {
   _drag = i;
   const move = (e) => {
     const p = _svgPx(e);
-    mapState.points[i].px = Math.min(65535, Math.max(0, p.px));
-    mapState.points[i].py = Math.min(65535, Math.max(0, p.py));
+    // Clamp to the ACTUAL image extent (not the loose 16-bit validity bound), so
+    // a pin can never be dragged off the picture it belongs to (§4).
+    const c = mcClampToImage(p.px, p.py, mapState.w, mapState.h);
+    mapState.points[i].px = c.px;
+    mapState.points[i].py = c.py;
     redrawOverlay(); updateRms();
   };
   const up = () => { _drag = null; window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
@@ -1167,10 +1147,12 @@ function renderCalList() {
     r.append(el("span", "cal-idx", String(i + 1)));
     const lat = el("input", "input mono"); lat.type = "number"; lat.step = "any";
     lat.placeholder = "緯度"; lat.value = Number.isFinite(p.lat) ? String(p.lat) : "";
-    lat.addEventListener("input", () => { p.lat = parseFloat(lat.value); updateRms(); });
+    // Editing a coordinate must REDRAW the marker overlay immediately (its fit
+    // changed), not only recompute the RMS number.
+    lat.addEventListener("input", () => { p.lat = parseFloat(lat.value); redrawOverlay(); updateRms(); });
     const lng = el("input", "input mono"); lng.type = "number"; lng.step = "any";
     lng.placeholder = "經度"; lng.value = Number.isFinite(p.lng) ? String(p.lng) : "";
-    lng.addEventListener("input", () => { p.lng = parseFloat(lng.value); updateRms(); });
+    lng.addEventListener("input", () => { p.lng = parseFloat(lng.value); redrawOverlay(); updateRms(); });
     const del = el("button", "btn small", "移除"); del.type = "button";
     del.addEventListener("click", () => { mapState.points.splice(i, 1); redrawOverlay(); renderCalList(); updateRms(); });
     r.append(lat, lng, del);
@@ -1251,6 +1233,155 @@ async function uploadMap(input) {
   if (msg) msg.textContent = "地圖已更新。";
   input.value = "";
   refreshMap();
+}
+
+/* ── node deployment registry (E7-follow-up §15) ─────────────────────────
+ * Owner registers each node's AUTHORITATIVE fixed install coordinate (typed, or
+ * picked on the calibrated map via mcInverse). Same triple that Stage D writes
+ * to USB provisioning + GATT HELLO 11/12/13. Staff/member: read-only. Map
+ * markers come from these coordinates only — never people/SOS (§15.7). */
+function buildNodeRegistry() {
+  const card = el("div", "card map-tools");
+  card.append(el("h3", null, "節點部署登記"));
+  card.append(el("div", "sub", mapState.canEdit
+    ? "登記每個節點的固定安裝座標（手機 GPS 或在已校準地圖上選點）。同一組座標亦由部署工具寫入 USB provisioning／GATT（Stage D 硬體驗收）。"
+    : "節點部署與健康（唯讀）。"));
+  const list = el("div", "node-reg-list"); list.id = "node-reg-list";
+  card.append(list);
+  if (mapState.canEdit) {
+    const row = el("div", "cal-actions");
+    const idInput = el("input", "input mono"); idInput.type = "number";
+    idInput.min = "1"; idInput.max = "65535"; idInput.id = "node-add-id";
+    idInput.placeholder = "節點 ID (1–65535)";
+    const add = el("button", "btn primary", "＋ 新增節點"); add.type = "button";
+    add.addEventListener("click", addNode);
+    row.append(idInput, add);
+    card.append(row);
+  }
+  const msg = el("div", "sub"); msg.id = "node-reg-msg"; card.append(msg);
+  setTimeout(renderNodeList, 0);
+  return card;
+}
+
+function nodeHealthBadge(nd) {
+  if (nd.registered && nd.never_seen) return el("span", "chip", "未上線");
+  const h = nd.health;
+  if (!h) return el("span", "chip", "—");
+  const bits = [];
+  if (h.battery != null) bits.push("電 " + h.battery + "%");
+  bits.push(h.stale ? "離線" : "在線");
+  return el("span", "chip " + (h.stale ? "p1" : "ok"), bits.join(" · "));
+}
+
+function renderNodeList() {
+  const list = byId("node-reg-list");
+  if (!list) return;
+  clear(list);
+  const nodes = (mapState.registry && mapState.registry.nodes) || [];
+  if (nodes.length === 0) { list.append(el("div", "sub", "尚無節點。")); return; }
+  const canEdit = mapState.canEdit;
+  const canPick = mcFit(mapState.points).ok;   // map-pick needs a calibration
+  nodes.forEach((nd) => {
+    const r = el("div", "node-reg-row");
+    r.append(el("span", "cal-idx", nd.api_id || ("node-" + nd.node_id)));
+    r.append(nodeHealthBadge(nd));
+    if (canEdit && nd.registered) {
+      const name = el("input", "input"); name.value = nd.display_name || "";
+      name.maxLength = 64; name.placeholder = "名稱";
+      const lat = el("input", "input mono"); lat.type = "number"; lat.step = "any";
+      lat.placeholder = "緯度";
+      lat.value = nd.install_lat_e7 != null ? String(nd.install_lat_e7 / 1e7) : "";
+      const lng = el("input", "input mono"); lng.type = "number"; lng.step = "any";
+      lng.placeholder = "經度";
+      lng.value = nd.install_lng_e7 != null ? String(nd.install_lng_e7 / 1e7) : "";
+      const acc = el("input", "input mono"); acc.type = "number"; acc.min = "0";
+      acc.placeholder = "誤差 m";
+      acc.value = nd.install_accuracy_m != null ? String(nd.install_accuracy_m) : "";
+      const save = el("button", "btn", "儲存"); save.type = "button";
+      save.addEventListener("click", () => saveNodeFromInputs(nd.node_id, name, lat, lng, acc));
+      const del = el("button", "btn small", "退役"); del.type = "button";
+      del.addEventListener("click", () => deleteNode(nd.node_id));
+      r.append(name, lat, lng, acc, save);
+      if (canPick) {
+        const pick = el("button", "btn small", "從地圖選點"); pick.type = "button";
+        pick.addEventListener("click", () => startNodePick(nd.node_id));
+        r.append(pick);
+      }
+      r.append(del);
+    } else {
+      r.append(el("span", null,
+        nd.display_name || (nd.registered ? "（未命名）" : "（未登記，僅心跳）")));
+      if (nd.install_lat_e7 != null) {
+        r.append(el("span", "mono", (nd.install_lat_e7 / 1e7).toFixed(5) + ", "
+          + (nd.install_lng_e7 / 1e7).toFixed(5)));
+      }
+    }
+    list.append(r);
+  });
+}
+
+async function saveNodeFromInputs(nodeId, name, lat, lng, acc) {
+  const body = { display_name: name.value.trim() || null };
+  const latv = lat.value.trim(), lngv = lng.value.trim(), accv = acc.value.trim();
+  if (latv !== "" && lngv !== "") {
+    body.install_lat_e7 = Math.round(parseFloat(latv) * 1e7);
+    body.install_lng_e7 = Math.round(parseFloat(lngv) * 1e7);
+  } else {
+    body.install_lat_e7 = null; body.install_lng_e7 = null;
+  }
+  body.install_accuracy_m = accv !== "" ? Math.round(parseFloat(accv)) : null;
+  await saveNode(nodeId, body);
+}
+
+async function saveNode(nodeId, body) {
+  const msg = byId("node-reg-msg");
+  const g = fieldGuard();
+  try {
+    await apiGet(apiBase() + "/nodes/registry/" + nodeId, { method: "PUT", body });
+  } catch (e) {
+    if (guardStale(g)) return;
+    if (msg) msg.textContent = "儲存失敗：" + (e && e.status === 400 ? "座標或 ID 無效" : "連線問題");
+    return;
+  }
+  if (guardStale(g)) return;
+  if (msg) msg.textContent = "已儲存節點 " + nodeId + "。";
+  refreshMap();
+}
+
+async function deleteNode(nodeId) {
+  const g = fieldGuard();
+  try {
+    await apiGet(apiBase() + "/nodes/registry/" + nodeId, { method: "DELETE", raw: true });
+  } catch (e) { if (guardStale(g)) return; }
+  if (guardStale(g)) return;
+  refreshMap();
+}
+
+function addNode() {
+  const idInput = byId("node-add-id");
+  const msg = byId("node-reg-msg");
+  const v = parseInt(idInput.value, 10);
+  if (!(v >= 1 && v <= 65535)) { if (msg) msg.textContent = "節點 ID 必須為 1–65535。"; return; }
+  saveNode(v, { display_name: null });
+}
+
+function startNodePick(nodeId) {
+  const s = byId("cal-svg");
+  const fit = mcFit(mapState.points);
+  const msg = byId("node-reg-msg");
+  if (!s || !fit.ok) { if (msg) msg.textContent = "需要已校準的地圖才能在圖上選點。"; return; }
+  if (msg) msg.textContent = "在地圖上點一下，設定節點 " + nodeId + " 的安裝座標。";
+  mapState.pickNodeId = nodeId;
+  const onClick = (ev) => {
+    s.removeEventListener("click", onClick);
+    mapState.pickNodeId = null;
+    const p = _svgPx(ev);
+    const c = mcClampToImage(p.px, p.py, mapState.w, mapState.h);
+    const ll = mcInverse(fit.t, c.px, c.py);
+    saveNode(nodeId, { install_lat_e7: Math.round(ll.lat * 1e7),
+                       install_lng_e7: Math.round(ll.lng * 1e7) });
+  };
+  s.addEventListener("click", onClick);
 }
 
 /* ── management data ─────────────────────────────────────────────────── */

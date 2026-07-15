@@ -34,6 +34,17 @@ cryptography==47.0.0
 # Python 3.14.1 (pure-Python wheel, no ABI concern).
 segno==1.6.6
 
+# E7 (cloud custom map) — server-side map re-encode (cloud_api_v1.md §10.1:
+# downscale longest edge ≤ 4096 px, strip EXIF/metadata, sha256-address). The
+# stdlib cannot decode/re-encode PNG/JPEG, so `Pillow` is whitelisted in 附錄 F
+# for the gateway "E3 地圖重編碼（僅 cloud 形態 import）". Imported ONLY inside the
+# cloud PUT /map path (ignirelay_gateway/cloud.py `_reencode_map_image`) — the
+# LAN form never imports it. 附錄 F lists the 10.x line; the local toolchain is
+# Python 3.14.1 which has no 10.x cp314 wheel, so we pin 12.1.1 (same
+# environment-driven G13 deviation the cryptography pin records) — Owner may
+# re-pin if a Python <=3.12 gateway interpreter is mandated.
+Pillow==12.1.1
+
 # NOTE: the INDEPENDENT QR decoder used to prove the rendered QR scans back to
 # the exact IGNI1 payload (pyzbar + Pillow) is a TEST-ONLY dependency and lives
 # in requirements-dev.txt — it MUST NOT be installed on the production VPS.

@@ -22,7 +22,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import apistore, cloud_ingest, cloudauth, cloudstore, db, keys
+from . import (apistore, cloud_ingest, cloudauth, cloudstore, db, keys,
+               map_calibration)
 from .api import (ApiError, IgniJSONResponse, _error_response, _now_ms,
                   _parse_int, _STATUS_CODE_TO_ERROR)
 from .cloud_ingest import FieldVerifier
@@ -399,9 +400,11 @@ def _register_routes(app: FastAPI) -> None:
         try:
             _require_field_role(request, conn, fid)
             field = cloudstore.get_field(conn, fid)
+            map_block = _map_meta_block(conn, fid)
+            calib_block = _calibration_block(conn, fid)
         finally:
             conn.close()
-        return _field_meta_obj(fid, field)
+        return _field_meta_obj(fid, field, map_block, calib_block)
 
     @app.patch("/api/v1/fields/{fid}")
     async def patch_field(fid: str, request: Request):  # noqa: ANN202
@@ -449,9 +452,111 @@ def _register_routes(app: FastAPI) -> None:
             # ── everything is valid → apply as ONE atomic transaction. ──
             cloudstore.apply_field_patch(conn, fid, **updates)
             field = cloudstore.get_field(conn, fid)
+            map_block = _map_meta_block(conn, fid)
+            calib_block = _calibration_block(conn, fid)
         finally:
             conn.close()
-        return _field_meta_obj(fid, field)
+        return _field_meta_obj(fid, field, map_block, calib_block)
+
+    # ── field map & calibration (E7 §10.1–10.3) ──────────────────────────────
+    @app.put("/api/v1/fields/{fid}/map")
+    async def put_map(fid: str, request: Request):  # noqa: ANN202
+        ctype = (request.headers.get("content-type") or "").split(";")[0].strip()
+        if ctype not in ("image/png", "image/jpeg"):
+            raise ApiError(415, "unsupported_media_type",
+                           "Content-Type must be image/png or image/jpeg")
+        raw = await request.body()
+        if len(raw) > 8 * 1024 * 1024:            # §10.1: ≤ 8 MB in
+            raise ApiError(413, "payload_too_large", "map must be ≤ 8 MB")
+        if not raw:
+            raise ApiError(400, "bad_request", "empty body")
+        conn = _open_db(request)
+        try:
+            # Authenticate BEFORE the Pillow re-encode: owner-only mutation
+            # (archived ⇒ 403 field_closed), so no unauthenticated caller can
+            # spend the server's CPU decoding an image.
+            _require_field_role(request, conn, fid, owner_only=True, mutation=True)
+            out, width, height, out_ctype = _reencode_map_image(raw, ctype)
+            sha = hashlib.sha256(out).hexdigest()
+            now = _now_ms()
+            prev = cloudstore.get_field_map_meta(conn, fid)
+            # §10.1: a changed pixel frame invalidates the old pins — clear them
+            # in the SAME write; same dimensions ⇒ calibration retained.
+            dims_changed = prev is not None and (
+                prev["width"] != width or prev["height"] != height)
+            cloudstore.set_field_map(
+                conn, fid, sha256=sha, width=width, height=height,
+                content_type=out_ctype, image=out, now_ms=now,
+                clear_calibration=dims_changed)
+        finally:
+            conn.close()
+        return {"sha256": sha, "width": width, "height": height,
+                "content_type": out_ctype, "updated_ms": now}
+
+    @app.get("/api/v1/fields/{fid}/map")
+    async def get_map(fid: str, request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            # §10.2 auth: session owner/staff OR a member_token of {fid}. Members
+            # send a Bearer token; the console uses the session cookie — disjoint
+            # in practice, so a Bearer selects the member path (archived ⇒ 403).
+            if _bearer_token(request) is not None:
+                _require_member(request, conn, fid)
+            else:
+                _require_field_role(request, conn, fid)
+            row = cloudstore.get_field_map_blob(conn, fid)
+        finally:
+            conn.close()
+        if row is None:
+            raise ApiError(404, "not_found")
+        etag = '"' + row["sha256"] + '"'
+        headers = {"ETag": etag, "Cache-Control": "private, max-age=86400"}
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        return Response(content=row["image"], media_type=row["content_type"],
+                        headers=headers)
+
+    @app.put("/api/v1/fields/{fid}/map/calibration")
+    async def put_calibration(fid: str, request: Request):  # noqa: ANN202
+        body = await _json_object(request)
+        try:
+            points = map_calibration.parse_control_points(body.get("control_points"))
+        except ValueError as e:
+            raise ApiError(400, "bad_request", str(e))
+        now = _now_ms()
+        conn = _open_db(request)
+        try:
+            # owner-only mutation; archived ⇒ 403 field_closed.
+            _require_field_role(request, conn, fid, owner_only=True, mutation=True)
+            if cloudstore.get_field_map_meta(conn, fid) is None:
+                raise ApiError(409, "no_map")     # §10.3: calibrate needs a map
+            # Validate by running the ONE normative fit (map_calibration_v1.md).
+            res = map_calibration.fit_calibration(points)
+            if not res.ok:
+                raise ApiError(400, "bad_request", res.reason)
+            # SINGLE-SOURCE: store ONLY the control points (never coefficients).
+            cp_json = json.dumps(
+                [{"px": p.px, "py": p.py, "lat": p.lat, "lng": p.lng}
+                 for p in points], separators=(",", ":"))
+            cloudstore.set_field_calibration(conn, fid, control_points_json=cp_json,
+                                             now_ms=now)
+        finally:
+            conn.close()
+        return _calibration_full_response(points, now)
+
+    @app.get("/api/v1/fields/{fid}/map/calibration")
+    async def get_calibration(fid: str, request: Request):  # noqa: ANN202
+        conn = _open_db(request)
+        try:
+            _require_field_role(request, conn, fid)     # session owner/staff
+            row = cloudstore.get_field_calibration(conn, fid)
+        finally:
+            conn.close()
+        if row is None:
+            raise ApiError(404, "not_found")
+        points = map_calibration.parse_control_points(
+            json.loads(row["control_points_json"]))
+        return _calibration_full_response(points, row["updated_ms"])
 
     # NOTE: there is deliberately NO HTTP endpoint that renders a field's join
     # QR. §12.4 is explicit — `field_join_secret` has "no read-back endpoint at
@@ -635,6 +740,8 @@ def _register_routes(app: FastAPI) -> None:
         try:
             row, field = _require_member(request, conn, fid)
             broadcasts = cloudstore.admin_broadcasts(conn, fid, now)
+            map_block = _map_meta_block(conn, fid)
+            calib_block = _calibration_block(conn, fid)
         finally:
             conn.close()
         body = {
@@ -642,9 +749,12 @@ def _register_routes(app: FastAPI) -> None:
                       "status": field["status"]},
             "role": row["role"],
             "policy": {"peer_visibility": field["peer_visibility"]},
-            # map/calibration land in E7; E3 delivers them as the spec's `null`.
-            "map": None,
-            "calibration": None,
+            # E7 §10.4: map metadata (sha256/dims — App verifies + caches to disk)
+            # and calibration CONTROL POINTS ONLY (§10.3 single-source — the App
+            # refits locally). `null` until the owner uploads / calibrates. Both
+            # ride the stable ETag content, so an update yields a fresh ETag.
+            "map": map_block,
+            "calibration": calib_block,
             "admin_broadcasts": broadcasts,
             # §10.4: the app-bundle is the ONE authorized full-key delivery path
             # (the App is the intended holder; over TLS, to an authenticated
@@ -726,16 +836,89 @@ def _binding_view(bindings: list[dict]) -> list[dict]:
              "status": b.get("status"), "role": b["role"]} for b in bindings]
 
 
-def _field_meta_obj(fid: str, field: dict) -> dict:
+def _map_meta_block(conn, fid: str) -> Optional[dict]:
+    """The §9/§10 `map` block (metadata only, no image bytes) or None."""
+    m = cloudstore.get_field_map_meta(conn, fid)
+    if m is None:
+        return None
+    return {"sha256": m["sha256"], "width": m["width"], "height": m["height"],
+            "content_type": m["content_type"], "updated_ms": m["updated_ms"]}
+
+
+def _calibration_block(conn, fid: str) -> Optional[dict]:
+    """The §9/§10 `calibration` block — control POINTS only (§10.3 single-source;
+    every consumer refits) or None. The stored JSON is emitted as-is."""
+    row = cloudstore.get_field_calibration(conn, fid)
+    if row is None:
+        return None
+    return {"control_points": json.loads(row["control_points_json"])}
+
+
+def _calibration_full_response(points: list, updated_ms: int) -> dict:
+    """The PUT/GET /map/calibration response: control points PLUS the recomputed
+    DISPLAY fit summary (rms_px/rms_m/scale). The summary is recomputed on demand
+    from the points and is NEVER stored/transmitted as an input (§10.3). Callers
+    pass points that already passed the fit, so `res.ok` holds here."""
+    res = map_calibration.fit_calibration(points)
+    t = res.transform
+    return {
+        "control_points": [{"px": p.px, "py": p.py, "lat": p.lat, "lng": p.lng}
+                           for p in points],
+        "rms_px": res.rms_px, "rms_m": res.rms_m,
+        "scale_px_per_m": t.scale_px_per_m, "updated_ms": updated_ms,
+    }
+
+
+def _reencode_map_image(raw: bytes, declared_type: str) -> tuple[bytes, int, int, str]:
+    """Re-encode an uploaded map (§10.1): downscale so the longest edge ≤ 4096 px
+    (preserve aspect), STRIP all metadata (EXIF on a photographed paper map may
+    carry the photographer's GPS position), output PNG or JPEG matching the input
+    class. Returns (out_bytes, width, height, out_content_type). Pillow is
+    imported HERE — cloud form only (附錄 F); the LAN form never reaches this
+    path. A non-decodable body → 415."""
+    import io
+
+    from PIL import Image
+
+    try:
+        img = Image.open(io.BytesIO(raw))
+        img.load()
+    except Exception:
+        raise ApiError(415, "unsupported_media_type", "not a decodable image")
+
+    to_png = declared_type == "image/png"
+    w, h = img.size
+    longest = max(w, h)
+    if longest > 4096:
+        s = 4096 / longest
+        img = img.resize((max(1, round(w * s)), max(1, round(h * s))),
+                         Image.LANCZOS)
+    # Re-create the pixel data in a clean mode, then save with NO exif/pnginfo —
+    # so no source metadata survives into the stored artefact.
+    out = img.convert("RGB") if to_png is False else (
+        img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB"))
+    buf = io.BytesIO()
+    if to_png:
+        out.save(buf, format="PNG")
+        ctype = "image/png"
+    else:
+        out.save(buf, format="JPEG", quality=90)
+        ctype = "image/jpeg"
+    return buf.getvalue(), out.width, out.height, ctype
+
+
+def _field_meta_obj(fid: str, field: dict, map_block: Optional[dict],
+                    calibration_block: Optional[dict]) -> dict:
     """The §9 field metadata object (GET + PATCH response). `map`/`calibration`
-    stay `null` (E7 lands them — the spec's honest null); `ecare` is masked
-    (§12.4 — the full key never leaves via a read path)."""
+    carry the stored state (E7) or `null` when unset; `calibration` is control
+    POINTS only (§10.3). `ecare` is masked (§12.4 — the full key never leaves via
+    a read path)."""
     return {"field_id_hex": fid, "name": field["name"],
             "status": field["status"],
             "peer_visibility": field["peer_visibility"],
             "created_ms": field["created_ms"],
             "status_changed_ms": field["status_changed_ms"],
-            "map": None, "calibration": None,
+            "map": map_block, "calibration": calibration_block,
             "ecare": cloudstore.ecare_view(field)}
 
 

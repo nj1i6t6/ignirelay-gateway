@@ -80,6 +80,26 @@ def init_cloud_schema(conn: sqlite3.Connection) -> None:
             member_token_sha256 TEXT NOT NULL,
             PRIMARY KEY (field_id_hex, author_pubkey_hex)
         );
+        -- E7 §10.1: one re-encoded map image per field, addressed by its
+        -- post-encode SHA-256. The bytes live here (cloud DB); the App verifies
+        -- the sha256 before caching to disk. No derived pixels/coords stored.
+        CREATE TABLE IF NOT EXISTS field_maps (
+            field_id_hex TEXT PRIMARY KEY,
+            sha256 TEXT NOT NULL,
+            width INTEGER NOT NULL,
+            height INTEGER NOT NULL,
+            content_type TEXT NOT NULL,
+            image BLOB NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );
+        -- E7 §10.3 SINGLE-SOURCE rule: the calibration row stores ONLY the
+        -- control-point array (as JSON). No a/b/tx/ty/s/theta column may exist
+        -- — every consumer refits from the points (map_calibration_v1.md §9).
+        CREATE TABLE IF NOT EXISTS field_calibrations (
+            field_id_hex TEXT PRIMARY KEY,
+            control_points_json TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );
         """
     )
     # sos_acks: add the field dimension (§9 delta 4). Additive; LAN acks NULL.
@@ -218,6 +238,71 @@ def apply_field_patch(conn: sqlite3.Connection, field_id_hex: str, *,
     conn.execute("UPDATE fields SET " + ", ".join(sets)
                  + " WHERE field_id_hex = ?", params)
     conn.commit()
+
+
+# ── map & calibration (E7 §10.1–10.3) ────────────────────────────────────────
+def set_field_map(conn: sqlite3.Connection, field_id_hex: str, *, sha256: str,
+                  width: int, height: int, content_type: str, image: bytes,
+                  now_ms: int, clear_calibration: bool) -> None:
+    """Store (replace) the re-encoded map for a field. When the pixel frame
+    changes (§10.1: new width/height differ), the caller passes
+    `clear_calibration=True` and the old control points are dropped in the SAME
+    transaction — old pins are meaningless on a resized image."""
+    conn.execute(
+        "INSERT INTO field_maps (field_id_hex, sha256, width, height, "
+        "content_type, image, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(field_id_hex) DO UPDATE SET sha256=excluded.sha256, "
+        "width=excluded.width, height=excluded.height, "
+        "content_type=excluded.content_type, image=excluded.image, "
+        "updated_ms=excluded.updated_ms",
+        (field_id_hex, sha256, width, height, content_type, image, now_ms),
+    )
+    if clear_calibration:
+        conn.execute("DELETE FROM field_calibrations WHERE field_id_hex = ?",
+                     (field_id_hex,))
+    conn.commit()
+
+
+def get_field_map_meta(conn: sqlite3.Connection,
+                       field_id_hex: str) -> Optional[dict]:
+    """Map metadata (no blob) for the §9 field object / app-bundle, or None."""
+    r = conn.execute(
+        "SELECT sha256, width, height, content_type, updated_ms "
+        "FROM field_maps WHERE field_id_hex = ?", (field_id_hex,)).fetchone()
+    return dict(r) if r else None
+
+
+def get_field_map_blob(conn: sqlite3.Connection,
+                       field_id_hex: str) -> Optional[dict]:
+    """Full map row incl. `image` bytes for the GET /map download, or None."""
+    r = conn.execute(
+        "SELECT sha256, width, height, content_type, image, updated_ms "
+        "FROM field_maps WHERE field_id_hex = ?", (field_id_hex,)).fetchone()
+    return dict(r) if r else None
+
+
+def set_field_calibration(conn: sqlite3.Connection, field_id_hex: str, *,
+                          control_points_json: str, now_ms: int) -> None:
+    """Store the control-point array (JSON) for a field. SINGLE-SOURCE (§10.3):
+    the caller has already validated the points via the map_calibration fit and
+    passes ONLY the points — never fitted coefficients."""
+    conn.execute(
+        "INSERT INTO field_calibrations (field_id_hex, control_points_json, "
+        "updated_ms) VALUES (?, ?, ?) ON CONFLICT(field_id_hex) DO UPDATE SET "
+        "control_points_json=excluded.control_points_json, "
+        "updated_ms=excluded.updated_ms",
+        (field_id_hex, control_points_json, now_ms),
+    )
+    conn.commit()
+
+
+def get_field_calibration(conn: sqlite3.Connection,
+                          field_id_hex: str) -> Optional[dict]:
+    """The stored calibration row `{control_points_json, updated_ms}`, or None."""
+    r = conn.execute(
+        "SELECT control_points_json, updated_ms FROM field_calibrations "
+        "WHERE field_id_hex = ?", (field_id_hex,)).fetchone()
+    return dict(r) if r else None
 
 
 # ── accounts / bindings / sessions ───────────────────────────────────────────

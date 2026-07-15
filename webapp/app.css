@@ -382,3 +382,43 @@ html, body {
   .card { overflow-x: auto; }              /* wide tables scroll within the card */
   .table th { position: static; }          /* no sticky offset vs the wrapped appbar */
 }
+
+/* ── E7 field custom map + calibration ──────────────────────────────────── */
+.map-tools { margin-top: 12px; }
+.cal-wrap {
+  position: relative;
+  margin-top: 12px;
+  border: 1px solid var(--ig-border-1);
+  border-radius: var(--ig-radius-card);
+  overflow: hidden;
+  background: var(--ig-bg-0);
+}
+.cal-img { display: block; width: 100%; height: auto; }
+.cal-svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+/* calibration pins (owner, draggable) */
+.cal-pin { fill: var(--ig-warn); stroke: var(--ig-bg-0); stroke-width: 2; cursor: grab; }
+.cal-pin-label { fill: var(--ig-text-0); font-size: 11px; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+/* overlay markers — semantic colour = kind (SOS drawn last / on top) */
+.mk { stroke: var(--ig-bg-0); stroke-width: 1.5; }
+.mk.sos { fill: var(--ig-sos); }
+.mk.person { fill: var(--ig-brand); }
+.mk.node { fill: var(--ig-info); }
+.mk-unc { fill: none; stroke-width: 1.2; }
+.mk-unc.sos { stroke: var(--ig-sos); }
+.mk-unc.person { stroke: var(--ig-brand); }
+.mk-unc.node { stroke: var(--ig-info); }
+.mk.stale, .mk-unc.stale { opacity: 0.45; }
+/* calibration control list */
+.cal-list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.cal-row { display: flex; align-items: center; gap: 8px; }
+.cal-idx {
+  min-width: 22px; height: 22px; border-radius: 11px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--ig-warn); color: var(--ig-bg-0); font-size: 12px;
+}
+.cal-row .input { margin-top: 0; }
+.cal-actions { display: flex; gap: 8px; margin-top: 10px; }
+.btn.small { padding: 4px 10px; font-size: 12px; }
+.cal-rms { margin-top: 10px; font-family: var(--ig-font-mono); font-size: 13px; }
+.cal-rms.ok { color: var(--ig-ok); }
+.cal-rms.bad { color: var(--ig-warn); }

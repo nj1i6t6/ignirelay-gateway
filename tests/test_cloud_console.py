@@ -629,6 +629,30 @@ class CloudWebappShellTests(unittest.TestCase):
         self.assertIn("opts.keepalive = true", js)
         self.assertEqual(js.count("await fetch("), 1)
 
+    # ── E7: the console carries a self-contained calibration consumer ────────
+    def test_e7_map_calibration_console_present(self) -> None:
+        html = self.client.get("/").text
+        js = self.client.get("/app.js").text
+        # the map tab + panel + mount exist (owner calibration + overlay live here)
+        for marker in ('data-panel="map"', 'id="panel-map"', 'id="map-mount"'):
+            self.assertIn(marker, html, marker)
+        # an INDEPENDENT JS transform consumer (fit + forward) with the frozen
+        # projection constants — the console refits from points (§9 single-source).
+        self.assertIn("function mcFit", js)
+        self.assertIn("function mcForward", js)
+        self.assertIn("111320.0", js)
+        self.assertIn("110574.0", js)
+        # live RMS while placing pins, upload, and save all wired.
+        self.assertIn("function refreshMap", js)
+        self.assertIn("function updateRms", js)
+        self.assertIn("function uploadMap", js)
+        self.assertIn("/map/calibration", js)
+        # the binary map upload rides the SINGLE fetch path (rawBody option), so
+        # E7 adds NO second fetch(); and no SVG namespace URL / createElementNS.
+        self.assertIn("rawBody", js)
+        self.assertEqual(js.count("await fetch("), 1)
+        self.assertNotIn("createElementNS", js)
+
     # ── E6-follow-up-5: an expired/revoked-session logout must not dead-lock ──
     def test_durable_logout_treats_401_as_terminal_success(self) -> None:
         js = self.client.get("/app.js").text

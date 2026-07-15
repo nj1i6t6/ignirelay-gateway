@@ -36,6 +36,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
     activePanel = tab.dataset.panel;
     if (activePanel === "events") { evFilter.offset = 0; }
     if (activePanel === "manage") { refreshManage(); }
+    if (activePanel === "map") { refreshMap(); }
     refresh();
   });
 });
@@ -132,7 +133,12 @@ async function apiGet(path, options = {}) {
     const token = getToken();
     if (token) opts.headers["Authorization"] = "Bearer " + token;
   }
-  if (options.body !== undefined) {
+  if (options.rawBody !== undefined) {
+    // Binary upload (E7 map PUT) — a raw body with a caller-chosen Content-Type,
+    // still through the ONE fetch path (no second fetch() for file upload).
+    opts.headers["Content-Type"] = options.contentType || "application/octet-stream";
+    opts.body = options.rawBody;
+  } else if (options.body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(options.body);
   }
@@ -704,8 +710,11 @@ async function refresh() {
   else if (activePanel === "nodes") renderNodes(nodes.nodes);
   else if (activePanel === "presence") renderPresence(presence.presence);
   else if (activePanel === "events") await refreshEvents();
-  // manage / map panels are loaded on demand (tab switch / field switch),
-  // not on the 3 s dashboard poll — the poll must not clobber owner inputs.
+  // map: the poll refreshes ONLY the marker layer (never the pins / lat-lng
+  // inputs) so a live SOS appears without clobbering an owner mid-calibration.
+  else if (activePanel === "map") updateMapMarkers(sos, presence);
+  // manage panel is loaded on demand (tab switch / field switch), not on the
+  // 3 s dashboard poll — the poll must not clobber owner inputs.
 }
 
 /* version label (health needs no auth, so this works pre-login too). */
@@ -912,6 +921,336 @@ function clearAllPanels() {
   { const m = byId("map-mount"); if (m) { clear(m); show("map-mount", false); } }
   show("map-empty", true);
   evFilter.offset = 0;
+}
+
+/* ── field custom map + calibration (E7) ─────────────────────────────────
+ * Console consumer of map_calibration_v1.md: an INDEPENDENT JS implementation
+ * of the SAME transform the App Dart + cloud Python use — all three pass the
+ * one docs/specs/map_calibration_v1_vectors.json. Refits from control POINTS
+ * only (§9 single-source); never consumes fitted coefficients. Projected pixels
+ * are display-only (§1.5) — never written to any wire/DB path. */
+let mapState = { hasMap: false, w: 0, h: 0, sha: null, points: [], markers: [] };
+
+function mcWrapLngDelta(d) { while (d > 180) d -= 360; while (d <= -180) d += 360; return d; }
+
+// Full validation + fit (spec §7 order); sums sequential in index order.
+function mcFit(points) {
+  const n = points.length;
+  if (n < 2) return { ok: false, reason: "too-few-points" };
+  if (n > 10) return { ok: false, reason: "too-many-points" };
+  for (const p of points) {
+    if (![p.px, p.py, p.lat, p.lng].every(Number.isFinite)) {
+      return { ok: false, reason: "invalid-coordinate" };
+    }
+    if (Math.abs(p.lat) > 85 || Math.abs(p.lng) > 180) return { ok: false, reason: "invalid-coordinate" };
+    if (p.px < 0 || p.px > 65535 || p.py < 0 || p.py > 65535) return { ok: false, reason: "invalid-coordinate" };
+  }
+  const lat0 = points[0].lat, lng0 = points[0].lng, cos0 = Math.cos(lat0 * Math.PI / 180);
+  const g = points.map((p) => ({ e: mcWrapLngDelta(p.lng - lng0) * 111320.0 * cos0, n: (p.lat - lat0) * 110574.0 }));
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+    const ge = g[i].e - g[j].e, gn = g[i].n - g[j].n;
+    if (ge * ge + gn * gn < 0.0001) return { ok: false, reason: "coincident-points" };
+    const dpx = points[i].px - points[j].px, dpy = points[i].py - points[j].py;
+    if (dpx * dpx + dpy * dpy < 0.0001) return { ok: false, reason: "coincident-points" };
+  }
+  let sU = 0, sV = 0, sX = 0, sY = 0;
+  for (let i = 0; i < n; i++) { sU += g[i].e; sV += -g[i].n; sX += points[i].px; sY += points[i].py; }
+  const mU = sU / n, mV = sV / n, mX = sX / n, mY = sY / n;
+  let sSrc = 0, sDst = 0, pS = 0, qS = 0, sxu = 0, syv = 0, sxv = 0, syu = 0;
+  for (let i = 0; i < n; i++) {
+    const u = g[i].e - mU, v = -g[i].n - mV, x = points[i].px - mX, y = points[i].py - mY;
+    sSrc += u * u + v * v; sDst += x * x + y * y; pS += u * x + v * y; qS += u * y - v * x;
+    sxu += x * u; syv += y * v; sxv += x * v; syu += y * u;
+  }
+  const a = pS / sSrc, b = qS / sSrc;
+  const tx = mX - (a * mU - b * mV), ty = mY - (b * mU + a * mV);
+  const scale = Math.sqrt(a * a + b * b);
+  if (scale <= 1e-12) return { ok: false, reason: "degenerate-fit" };
+  if (n >= 3) {
+    const detM = sxu * syv - sxv * syu, rho = detM / (sSrc * sDst);
+    if (!(rho > 1e-9)) return { ok: false, reason: "mirror-detected" };
+  }
+  let sq = 0;
+  for (let i = 0; i < n; i++) {
+    const u = g[i].e, v = -g[i].n;
+    const rx = points[i].px - (a * u - b * v + tx), ry = points[i].py - (b * u + a * v + ty);
+    sq += rx * rx + ry * ry;
+  }
+  const rmsPx = Math.sqrt(sq / n);
+  return { ok: true, t: { lat0, lng0, a, b, tx, ty, scale }, rmsPx, rmsM: rmsPx / scale };
+}
+function mcForward(t, lat, lng) {
+  const e = mcWrapLngDelta(lng - t.lng0) * 111320.0 * Math.cos(t.lat0 * Math.PI / 180);
+  const nn = (lat - t.lat0) * 110574.0, u = e, v = -nn;
+  return { x: t.a * u - t.b * v + t.tx, y: t.b * u + t.a * v + t.ty };
+}
+
+async function refreshMap() {
+  if (!MODE.cloud || !curFid) return;
+  const g = fieldGuard();
+  let meta, sos, presence;
+  try {
+    [meta, sos, presence] = await Promise.all([
+      apiGet(apiBase()),
+      apiGet(apiBase() + "/sos/active"),
+      apiGet(apiBase() + "/presence"),
+    ]);
+  } catch (e) { return; }
+  if (guardStale(g)) return;      // field switched mid-flight — discard
+  renderMapPanel(meta, sos, presence);
+}
+
+function collectMarkers(sos, presence) {
+  const out = [];
+  for (const s of (sos && sos.active) || []) {
+    if (s.lat_1e7 != null && s.lng_1e7 != null) {
+      out.push({ lat: s.lat_1e7 / 1e7, lng: s.lng_1e7 / 1e7, kind: "sos",
+                 unc: s.acc_m != null ? s.acc_m : null, stale: false });
+    }
+  }
+  for (const p of (presence && presence.presence) || []) {
+    if (p.lat_1e7 != null && p.lng_1e7 != null) {
+      out.push({ lat: p.lat_1e7 / 1e7, lng: p.lng_1e7 / 1e7, kind: "person",
+                 unc: p.acc_m != null ? p.acc_m : null, stale: !!p.stale });
+    }
+  }
+  return out;
+}
+
+function renderMapPanel(meta, sos, presence) {
+  const mount = byId("map-mount");
+  if (!mount) return;
+  clear(mount);
+  const hasMap = !!(meta && meta.map);
+  const canEdit = canManageField();
+  mapState = { hasMap, w: hasMap ? meta.map.width : 0, h: hasMap ? meta.map.height : 0,
+               sha: hasMap ? meta.map.sha256 : null, canEdit,
+               points: hasMap && meta.calibration
+                 ? meta.calibration.control_points.map((p) => ({ px: +p.px, py: +p.py, lat: +p.lat, lng: +p.lng }))
+                 : [],
+               markers: collectMarkers(sos, presence) };
+  // Owner always sees the uploader (to set / replace the map); staff never.
+  if (canEdit) mount.append(buildUploader(hasMap));
+  if (!hasMap) {
+    show("map-empty", !canEdit);       // owner sees the uploader instead of the note
+    show("map-mount", canEdit);
+    return;
+  }
+  show("map-empty", false);
+  show("map-mount", true);
+  mount.append(buildMapView());
+  if (canEdit) mount.append(buildCalibControls());
+  redrawOverlay();
+  updateRms();
+}
+
+function buildUploader(hasMap) {
+  const card = el("div", "card map-tools");
+  card.append(el("div", "sub", hasMap ? "更換地圖（新圖尺寸不同會清除既有對位點）" : "上傳場域底圖（PNG/JPEG，≤8MB）"));
+  const input = el("input");
+  input.type = "file"; input.accept = "image/png,image/jpeg"; input.className = "input";
+  input.id = "map-file";
+  input.addEventListener("change", () => uploadMap(input));
+  card.append(input);
+  const msg = el("div", "sub", ""); msg.id = "map-upload-msg"; card.append(msg);
+  return card;
+}
+
+function buildMapView() {
+  const wrap = el("div", "cal-wrap");
+  // Build the <img> + <svg> via innerHTML: the HTML parser assigns the SVG
+  // namespace to the <svg> subtree automatically, so we avoid a namespace URL
+  // literal (§6 gate) and the imperative DOM-NS builder. Same-origin <img src> carries the
+  // session cookie (owner/staff) — NOT a fetch(), so the single-fetch rule holds.
+  // Every interpolated value is server-derived hex / a number — no user text.
+  wrap.innerHTML =
+    '<img class="cal-img" alt="場域地圖" src="' + apiBase()
+      + "/map?v=" + encodeURIComponent(mapState.sha) + '">'
+    + '<svg id="cal-svg" class="cal-svg" viewBox="0 0 ' + mapState.w + " " + mapState.h
+      + '" preserveAspectRatio="xMidYMid meet"></svg>';
+  return wrap;
+}
+
+// Radii in image-px so they scale with the viewBox; strokes stay crisp.
+function _r() { return Math.max(6, mapState.w * 0.009); }
+
+function _circle(cx, cy, r, cls) {
+  return '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" class="' + cls
+    + '" vector-effect="non-scaling-stroke"></circle>';
+}
+
+function redrawOverlay() {
+  const s = byId("cal-svg");
+  if (!s) return;
+  let out = "";
+  const fit = mcFit(mapState.points);
+  // marker layer FIRST, pins on top for the owner; SOS markers last within the
+  // marker layer so a live SOS is never hidden under a person/node dot.
+  if (fit.ok) {
+    const ordered = mapState.markers.slice().sort((a, b) => (a.kind === "sos") - (b.kind === "sos"));
+    for (const m of ordered) {
+      const q = mcForward(fit.t, m.lat, m.lng);
+      const st = m.stale ? " stale" : "";
+      if (m.unc != null && m.unc > 0) {
+        out += _circle(q.x, q.y, m.unc * fit.t.scale, "mk-unc " + m.kind + st);
+      }
+      out += _circle(q.x, q.y, m.kind === "sos" ? _r() * 1.2 : _r(), "mk " + m.kind + st);
+    }
+  }
+  if (mapState.canEdit) {
+    mapState.points.forEach((p, i) => {
+      out += _circle(p.px, p.py, _r() * 1.1, "cal-pin");
+      out += '<text x="' + p.px + '" y="' + p.py + '" class="cal-pin-label">' + (i + 1) + "</text>";
+    });
+  }
+  s.innerHTML = out;
+  if (mapState.canEdit) {
+    const pins = s.querySelectorAll(".cal-pin");
+    pins.forEach((c, i) => c.addEventListener("pointerdown", (ev) => startPinDrag(ev, i)));
+  }
+}
+
+// The poll refreshes ONLY the marker set — never touches the pins / inputs.
+function updateMapMarkers(sos, presence) {
+  if (!mapState.hasMap || !byId("cal-svg")) return;
+  mapState.markers = collectMarkers(sos, presence);
+  redrawOverlay();
+}
+
+let _drag = null;
+function _svgPx(ev) {
+  const s = byId("cal-svg"); const r = s.getBoundingClientRect();
+  return { px: (ev.clientX - r.left) / r.width * mapState.w,
+           py: (ev.clientY - r.top) / r.height * mapState.h };
+}
+function startPinDrag(ev, i) {
+  if (!mapState.canEdit) return;
+  ev.preventDefault();
+  _drag = i;
+  const move = (e) => {
+    const p = _svgPx(e);
+    mapState.points[i].px = Math.min(65535, Math.max(0, p.px));
+    mapState.points[i].py = Math.min(65535, Math.max(0, p.py));
+    redrawOverlay(); updateRms();
+  };
+  const up = () => { _drag = null; window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+
+function buildCalibControls() {
+  const card = el("div", "card map-tools");
+  card.append(el("h3", null, "對位點校準"));
+  card.append(el("div", "sub", "在圖上拖曳對位點，填入該點的實際經緯度（可由 App 位置卡複製）。2–10 點。"));
+  const list = el("div", "cal-list"); list.id = "cal-list";
+  card.append(list);
+  const row = el("div", "cal-actions");
+  const add = el("button", "btn", "＋ 新增對位點"); add.type = "button";
+  add.addEventListener("click", addPoint);
+  const save = el("button", "btn primary", "儲存校準"); save.type = "button"; save.id = "cal-save";
+  save.addEventListener("click", saveCalibration);
+  row.append(add, save);
+  card.append(row);
+  const rms = el("div", "cal-rms"); rms.id = "cal-rms"; card.append(rms);
+  const msg = el("div", "sub"); msg.id = "cal-msg"; card.append(msg);
+  // build the input rows after the container is in the DOM
+  setTimeout(renderCalList, 0);
+  return card;
+}
+
+function renderCalList() {
+  const list = byId("cal-list");
+  if (!list) return;
+  clear(list);
+  mapState.points.forEach((p, i) => {
+    const r = el("div", "cal-row");
+    r.append(el("span", "cal-idx", String(i + 1)));
+    const lat = el("input", "input mono"); lat.type = "number"; lat.step = "any";
+    lat.placeholder = "緯度"; lat.value = Number.isFinite(p.lat) ? String(p.lat) : "";
+    lat.addEventListener("input", () => { p.lat = parseFloat(lat.value); updateRms(); });
+    const lng = el("input", "input mono"); lng.type = "number"; lng.step = "any";
+    lng.placeholder = "經度"; lng.value = Number.isFinite(p.lng) ? String(p.lng) : "";
+    lng.addEventListener("input", () => { p.lng = parseFloat(lng.value); updateRms(); });
+    const del = el("button", "btn small", "移除"); del.type = "button";
+    del.addEventListener("click", () => { mapState.points.splice(i, 1); redrawOverlay(); renderCalList(); updateRms(); });
+    r.append(lat, lng, del);
+    list.append(r);
+  });
+}
+
+function addPoint() {
+  if (mapState.points.length >= 10) return;
+  mapState.points.push({ px: mapState.w / 2, py: mapState.h / 2, lat: NaN, lng: NaN });
+  redrawOverlay(); renderCalList(); updateRms();
+}
+
+function updateRms() {
+  const out = byId("cal-rms");
+  if (!out) return;
+  const fit = mcFit(mapState.points);
+  if (fit.ok) {
+    out.textContent = "RMS 殘差：" + fit.rmsM.toFixed(2) + " m（" + fit.rmsPx.toFixed(1) + " px）";
+    out.className = "cal-rms ok";
+  } else {
+    out.textContent = "校準未就緒：" + calReasonText(fit.reason);
+    out.className = "cal-rms bad";
+  }
+  const save = byId("cal-save"); if (save) save.disabled = !fit.ok;
+}
+
+function calReasonText(reason) {
+  const m = {
+    "too-few-points": "至少需要 2 個對位點",
+    "too-many-points": "最多 10 個對位點",
+    "invalid-coordinate": "有對位點的經緯度無效或未填",
+    "coincident-points": "有兩個對位點重疊",
+    "degenerate-fit": "對位點退化，無法擬合",
+    "mirror-detected": "偵測到鏡像/共線，請讓對位點不共線",
+  };
+  return m[reason] || reason;
+}
+
+async function saveCalibration() {
+  const msg = byId("cal-msg");
+  const fit = mcFit(mapState.points);
+  if (!fit.ok) { if (msg) msg.textContent = "無法儲存：" + calReasonText(fit.reason); return; }
+  const g = fieldGuard();
+  const body = { control_points: mapState.points.map((p) => ({ px: p.px, py: p.py, lat: p.lat, lng: p.lng })) };
+  try {
+    await apiGet(apiBase() + "/map/calibration", { method: "PUT", body });
+  } catch (e) {
+    if (guardStale(g)) return;
+    if (msg) msg.textContent = "儲存失敗：" + (e && e.status === 400 ? "伺服器拒絕（請檢查對位點）" : "連線問題");
+    return;
+  }
+  if (guardStale(g)) return;
+  if (msg) msg.textContent = "已儲存校準。";
+  refreshMap();
+}
+
+async function uploadMap(input) {
+  const msg = byId("map-upload-msg");
+  const f = input.files && input.files[0];
+  if (!f) return;
+  if (f.size > 8 * 1024 * 1024) { if (msg) msg.textContent = "檔案超過 8MB。"; input.value = ""; return; }
+  const ctype = f.type === "image/jpeg" ? "image/jpeg" : "image/png";
+  const g = fieldGuard();
+  let buf;
+  try { buf = await f.arrayBuffer(); } catch (e) { if (msg) msg.textContent = "讀取檔案失敗。"; return; }
+  try {
+    await apiGet(apiBase() + "/map", { method: "PUT", rawBody: buf, contentType: ctype });
+  } catch (e) {
+    if (guardStale(g)) return;
+    const code = e && e.status;
+    if (msg) msg.textContent = code === 413 ? "檔案超過 8MB。"
+      : code === 415 ? "格式不支援（請用 PNG 或 JPEG）。" : "上傳失敗。";
+    input.value = "";
+    return;
+  }
+  if (guardStale(g)) return;
+  if (msg) msg.textContent = "地圖已更新。";
+  input.value = "";
+  refreshMap();
 }
 
 /* ── management data ─────────────────────────────────────────────────── */

@@ -1134,3 +1134,34 @@ E1 contract sign-off: 2026-07-09
 - **BLOCKED: none。** 無需改任何 frozen wire/GATT/provisioning 欄位即完成。
 - next：回報 Codex 覆審 E7-follow-up（六項）。**不自行 sign-off、不開 EC、不宣稱 Stage E DONE／Exit。** E2 §10 真 VPS USER-GATE 仍待 Owner（與 E7 無關）。
 - commit：`[E7-follow-up] cloud node registry + real JS conformance + upload hardening + console UX @ 00bc55f` ＋ `docs: STATUS entry — E7-follow-up READY-FOR-REVIEW @ 00bc55f`。
+
+## [2026-07-15] E7-follow-up-2 READY-FOR-REVIEW — 節點 registry partial-update + body 邊界 + auth-before-body（gateway `aafceca`；未 merge/push）
+
+Codex E7-follow-up 覆審提 4 個阻擋，其中 3 個屬 gateway 側（另 1 個 App 側同輪修）。**保留 `00bc55f`/`a0ea7dd`，新增 follow-up-2 functional + STATUS 兩段式；不 merge/push、不開 EC、不宣稱 E7 sign-off／Stage E DONE。**
+
+### 必修3 — Node Registry PUT 改為 presence-aware ＋ 原子（§15.3）
+- **語意**：body 送任意 subset＝欄位「未出現」**保留**既有值、「明確 null」**清除**、全新節點缺省欄位才是 null。修正舊行為（未送欄位被覆寫為 null）。
+- `_validate_node_body` 改回傳「只含 body 實際帶到的欄位」的 dict；`cloudstore.upsert_field_node(fields=…)` 動態組 **單一** `INSERT … ON CONFLICT DO UPDATE SET`，`SET` 只碰有帶到的欄位 → 無 read-modify-write 缺口，兩個各帶一欄的並行 PUT 不會互相遺失。
+- **「從地圖選點」**只送 lat/lng → 不再清掉 `display_name`／`install_accuracy_m`（console JS 未動，行為改自後端）。lat/lng 仍須成對（單邊或一 null 一值→400）。
+- **spec §15.3 文義**：補「absent=keep／null=clear／atomic」規範文字；**未再 bump rev**（`cloud-api-v1-2` 仍未 sign-off，Codex 允本輪修文義）。header/changelog 未動。
+
+### 必修4 — request body 邊界 ＋ 認證先於讀 body
+- `_read_capped_body`：在 `extend` **之前** 檢查 `len(chunk) > cap - len(buf)`，超限立即 413——單一超大 chunk 不會先被複製進 buffer（舊碼是 extend 後才檢查）。
+- `_json_object`：改走 `_read_capped_body`（**64 KiB** 上限）；所有 control JSON（join/patch/ecare/roster/calibration/node）皆有界，無 Content-Length／chunked 亦守。
+- **auth-before-body**：`put_calibration`、`put_node` 都改成先 `_require_field_role(owner_only,mutation)` 才讀/解析 body 與跑 fit（`put_map` 前輪已如此）。未登入/非 owner 不會讓我們讀 body 或花 CPU。
+
+### 補測（gateway，+6；`304` OK）
+- `test_cloud_nodes_registry.py`：`test_partial_update_keeps_unsent_fields`（name-only 保留座標/accuracy、coord-only 保留 name/accuracy）、`test_explicit_null_clears_field`、`test_sequential_single_field_updates_do_not_lose`；並把舊 `test_owner_upsert_edit_and_read` 斷言改為 accuracy **保留**（不再是 null）；`test_lone_coordinate_rejected` 加「一 null 一值」案例。
+- `test_cloud_map_upload_security.py`：`test_single_oversized_chunk_is_413_without_buffering`（單 9 MiB chunk）、`test_unauth_large_json_body_is_auth_error_not_read`（未登入巨大 JSON→401，body 未讀）、`test_authed_oversized_json_body_is_413`（登入後 >64 KiB→413）。
+
+### DoD / gates（gateway 側）
+- **GATE-GW**：`python -W error::ResourceWarning -m unittest discover -s tests` → **304 OK（skipped=1＝C4 bsim）**、0 ResourceWarning／tracemalloc clean（298→304＝+6）。
+- **JS conformance**：`node tests/js/map_calibration_conformance.js ../IgniRelay/docs/specs/map_calibration_v1_vectors.json` → exit 0（14/7/28/28，生產 module 未動）。
+- **frozen 未授權修改＝空**：`API_V1.md`／`tokens.css`／`wire.py` 對 `2934d66` byte-identical；`cloud_api_v1.md` 只在 §15.3 補文義（無 rev bump／無新 endpoint／無 wire/GATT/provisioning 變動）；webapp（app.js/map_calibration.js/app.css/index.html）**本輪未動**（console 行為改自後端）。
+- **DESIGN_LANGUAGE §6**：webapp 未動故續綠。
+
+### deviation / BLOCKED
+- 沿用 follow-up：**deviation①** `Pillow==12.1.1` cloud-runtime（Owner 接受）；**deviation②** app-bundle additive `nodes` 下發固定安裝座標（同 GATT HELLO 11/12/13，非 PII）。
+- **BLOCKED: none。** 無需改任何 frozen wire/GATT/provisioning 欄位即完成。
+- next：回報 Codex 最終覆審 E7-follow-up-2（雙 repo，四項）。**不自行 sign-off、不開 EC、不宣稱 Stage E DONE／Exit。** E2 §10 真 VPS USER-GATE 仍待 Owner（與 E7 無關）。
+- commit：`[E7-follow-up-2] node registry partial-update + body caps + auth-before-body @ aafceca` ＋ `docs: STATUS entry — E7-follow-up-2 READY-FOR-REVIEW @ aafceca`。

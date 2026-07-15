@@ -1062,3 +1062,30 @@ E1 contract sign-off: 2026-07-09
 - **正式階段狀態**：E1 DONE、E3 DONE、E4 sign-off、E5 sign-off、**E6 sign-off DONE**（本 entry）；E2＝VPS USER-GATE pending。下一步＝Owner 授權開 **E7 自訂地圖校準**（gateway 新分支 `e7-custom-map` 自本 E6 sign-off tip 建立；App 新分支 `e7-custom-map` 自 `e4-app-cloud-integration` 建立；main／`d0-hw-retarget` 不碰、不 merge、不 push）。
 - **deviation \ BLOCKED: none。**
 - commit: `docs: E6 sign-off — accept cloud owner/staff console @ 921896d`
+
+---
+
+## [2026-07-15] E7 — 場域自訂地圖（georeferencing）READY-FOR-REVIEW — 執行者：Claude（施工 AI，Owner/Codex 授權，E6 sign-off 後開 E7）
+
+分支 `e7-custom-map`（自 E6 sign-off tip `4beadfc` 建立）。前置 E1（`map_calibration_v1.md`＋vectors＋generator，E1 已 sign-off 凍結）、E6 sign-off、A10b 皆具備。**不改任何 frozen（`cloud_api_v1.md`/`API_V1.md`/`tokens.css`/`wire.py`/E1 三檔）、不開 EC、不宣稱 Stage E DONE、未 merge/push；App `d0`/main 未碰。**
+
+### 一、範圍與交付（本輪 gateway 側）
+- **伺服器變換（`ignirelay_gateway/map_calibration.py`，新）**：`map_calibration_v1.md` 的 cloud 消費者，逐句對照凍結 generator 參考實作（相同 sum 次序、binary64、§7 檢查順序、§6 鏡像）；純 stdlib（僅 `math`），無副作用、LAN 形態不 import。
+- **`PUT/GET /map`（§10.1-10.2）**：owner 上傳→Pillow 重編碼（最長邊≤4096 縮放、EXIF/metadata 全剝除、sha256 定址、PNG/JPEG 依輸入類別）；8MB→413、非影像/錯型→415、空 body→400；下載雙認證（session owner/staff 或 member_token），`ETag`＋`Cache-Control: private, max-age=86400`＋`If-None-Match`→304、無圖→404。**認證先於 Pillow 重編碼**（未認證者不耗 CPU）。Pillow＝cloud 形態 runtime 依賴，僅於上傳路徑內 import。
+- **`PUT/GET /map/calibration`（§10.3）**：owner-only；跑同一份 fit 驗證，任何 §8 拒絕原因→`400 {detail:<reason>}`；**單一來源＝只存 control points（JSON），無任何 a/b/tx/ty/scale/θ 欄位**；回應含重算的 display fit summary（rms_px/rms_m/scale）——never an input；無圖先於 fit→`409 no_map`；換圖尺寸不同→同一交易清除舊點（§10.1）。
+- **field GET/PATCH＋member app-bundle**：`map`/`calibration` 由既有 `null` 佔位改為回填真值（calibration 僅 control points，§10.4）。
+- **console（webapp）**：`panel-map` 加入自足 JS 校準消費者（`mcFit`/`mcForward`，同凍結常數 111320.0/110574.0，refit from points）——owner 上傳圖、2–10 個**可拖曳**對位點＋每點 lat/lng 輸入、**即時 RMS（公尺）**、儲存；人員/節點/SOS **疊加**（SOS 永遠最上層）＋不確定圈＋stale 淡化。顏色一律走 `tokens.css` class（app.js 零色字面值）；二進位上傳走**單一 fetch path**（`apiGet` 新增 additive `rawBody`/`contentType`，`await fetch(` 仍 1）；SVG 以 innerHTML 建（HTML parser 自動賦 SVG namespace，避開 §6 namespace-URL 字面值）。staff 唯讀（無對位點/儲存/上傳，仍見圖）；archived→mutation 403 field_closed。
+
+### 二、DoD 對照
+- **D2（Python vectors 綠）DONE**：`tests/test_map_calibration_vectors.py`＝以 sibling 相對路徑 `../IgniRelay/docs/specs/map_calibration_v1_vectors.json`（`IGNIRELAY_MAP_CAL_VECTORS` 可覆寫）就地讀取**同一份**（禁複製）；14 positive refit 內 §10 容差、7 negative 原因精確、反射觸發 mirror。
+- **D3（校準冪等）DONE（伺服器側）**：`test_calibration_save_reload_refit_is_idempotent`＝PUT→GET control points byte-round-trip、伺服器重算 fit 穩定、再 PUT 同點無漂移。
+- **D5 部分**：GATE-GW＝`python -W error::ResourceWarning -m unittest discover -s tests` **278 OK（skipped=1＝C4 bsim）**、0 ResourceWarning；DESIGN_LANGUAGE §6（app.js 零 `://`／色字面值／`createElementNS`；app.css/index.html 零 hex/rgb；`await fetch(` 仍 1）通過；frozen diff（四檔對 `2934d66`）byte-identical。
+- **D4（console overlay smoke）DONE（後台側）**：真 uvicorn(loopback:8102,cloud,owner1+staff1+active 場域+已存地圖+2 點校準)+in-app 瀏覽器逐一驗證：owner 地圖頁載入圖（800×600 解碼）、2 對位點、RMS「0.00 m」、上傳器在；注入 person+SOS marker→**SOS 為最後繪製（最上層）**＋不確定圈；擾動 3 點→RMS「41.71 m」即時更新、class ok；鏡像/共線→中文原因＋儲存禁用；真 SAVE round-trip（伺服器存 3 點 rms_m 41.4、pins reload 3）；staff 唯讀（0 pins/無儲存/無上傳/仍見圖）；1280 與 390 水平溢出 0、console 0 error、全 loopback。
+
+### 三、deviation / 尚未完成
+- **deviation（依賴）**：新增 `Pillow==12.1.1` 為 **cloud 形態 runtime** 依賴（§10.1 地圖重編碼；LAN 不 import）。附錄 F 列 10.x line，本機 Python 3.14.1 無 10.x cp314 wheel，故 pin 12.1.1（同 cryptography/segno 的 environment-driven G13 慣例）——**flag 給 Owner 追認附錄 F 條目**。requirements.txt 已註記。
+- **尚未完成（明列，供 Codex 覆審知情）**：**App 端「live field-screen 疊加掛載」未於本輪落地**——App 已交付 production 變換 lib＋overlay widget＋conformance＋smoke（見 App repo `fb53e9d`／D1 綠），但把 overlay 掛進真實 field 畫面尚需（a）由 app-bundle 解析 calibration control points 進 membership、（b）將 E4 快取圖解碼為 `ui.Image`、（c）field 畫面新增地圖區塊並餵入 member 的 SOS/presence marker。此整合會動到**已 sign-off 的 E4 雲端管線**與 511 行 live 畫面，風險較高，故留待本輪 Codex 覆審後的 follow-up 完成（並重跑 E4 迴歸）。**owner 校準工作流（E7 主體）已 100% 可用並經真瀏覽器驗證。**
+- **安全紅線自檢**：join secret 無 readback；calibration 只存/傳 control points（無係數）；投影像素/距離為 display-only 未進 wire/DB；EXIF 上傳即剝除（避免洩露拍攝者 GPS）；未改 frozen/wire 契約與 B4 驗證。
+- **deviation \ BLOCKED: none（除上列 Pillow 依賴追認 + App live-mount follow-up）。**
+- next: 回報 Codex 覆審 E7。App live-mount follow-up 待覆審後補；不自行 sign-off、不開 EC、不宣稱 Stage E DONE。E2 §10 真 VPS USER-GATE 仍待 Owner（與 E7 無關）。
+- commit：`[E7] cloud custom map upload, calibration store + console UI @ b4e75d1` ＋ `docs: STATUS entry — E7 READY-FOR-REVIEW @ b4e75d1`（App repo：`[E7] App map-calibration transform + overlay view @ fb53e9d` ＋ App STATUS entry）

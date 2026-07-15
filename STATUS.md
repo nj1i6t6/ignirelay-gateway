@@ -1089,3 +1089,48 @@ E1 contract sign-off: 2026-07-09
 - **deviation \ BLOCKED: none（除上列 Pillow 依賴追認 + App live-mount follow-up）。**
 - next: 回報 Codex 覆審 E7。App live-mount follow-up 待覆審後補；不自行 sign-off、不開 EC、不宣稱 Stage E DONE。E2 §10 真 VPS USER-GATE 仍待 Owner（與 E7 無關）。
 - commit：`[E7] cloud custom map upload, calibration store + console UI @ b4e75d1` ＋ `docs: STATUS entry — E7 READY-FOR-REVIEW @ b4e75d1`（App repo：`[E7] App map-calibration transform + overlay view @ fb53e9d` ＋ App STATUS entry）
+
+---
+
+## [2026-07-15] E7-follow-up — Codex 中期審查修正 READY-FOR-REVIEW — 執行者：Claude（施工 AI，Owner/Codex 授權）
+
+分支 `e7-custom-map`（續同分支，未切 main、未 merge/push、未開 EC）。回應 Codex E7 中期審查六點；Owner 裁定：①接受 `Pillow==12.1.1`（Python 3.14 相容偏差，非 blocker）②不接受「節點圖層永久留空」③採部署座標設計（節點不裝 GPS/不經 LoRa 回報位置，安裝時手機取座標一次寫入 USB provisioning＋cloud registry，Stage D 負責真寫入/持久化/三方一致）④**明確授權依 G6 對 `cloud_api_v1.md` 做 additive rev bump**（不改任何 wire/GATT/provisioning 既有欄位語意）。**本 entry 為 gateway 側（二/三/四/五）；App 側（一）見 App repo；Stage D 驗收規劃（六）記於 App repo `docs/MASTER_EXECUTION_PLAN.md §8/§8.1`。**
+
+### 二、JS 校準改為真 conformance（原僅 grep 字串→不算）
+- **抽出共享生產模組 `webapp/map_calibration.js`**：mcFit/mcForward/**mcInverse**/mcClampToImage＋凍結常數；瀏覽器掛 `window.IgniMapCal`、Node 走 `module.exports`（單一來源，同一檔）。`index.html` 於 app.js **之前**載入；app.js 改以 `IgniMapCal` 解構消費（移除內嵌 mcFit/mcForward，`await fetch(` 仍 1）。
+- **Node conformance harness `tests/js/map_calibration_conformance.js`**：`require` 生產模組，就地讀**同一份** `docs/specs/map_calibration_v1_vectors.json`（禁複製），對全 14 positive 驗 fit/forward/inverse＋§10 容差、全 7 negative 依宣告原因拒絕、反射觸發 mirror、clamp 驗到圖界；印 JSON summary，任何不符 exit≠0。
+- **Python 包裝 `tests/test_map_calibration_js_vectors.py`**：spawn `node` 跑 harness、斷言 exit 0＋summary 計數（node 缺→skip，本機/CI 有 node 必綠）。⇒ **Dart／Python／JS 三消費者對同一 corpus 全過**（本機實跑 `{"ok":true,"positive":14,"negative":7,"probes":28,"inverse":28}`）。
+
+### 三、地圖上傳安全（§10.1 加固）
+- **認證先於讀 body**：`put_map` 先 Content-Type（415）→`_require_field_role(owner,mutation)`→**才**讀 body（未授權/大 body 由 403/401 先擋，證於測試回 403 而非 413）。
+- **streaming 有界讀（硬上限 8 MiB）**：`_read_capped_body` 逐 chunk 累積、超限即 413，**不先整包載入**；無 Content-Length／chunked 亦守（httpx generator body 走 chunked 驗）。
+- **格式對宣告 MIME 一致**：Pillow 解出 `format` 必須符宣告（JPEG 冒充 png／反之→415）。
+- **decompression bomb**：`Image.MAX_IMAGE_PIXELS=64_000_000`＋`warnings.simplefilter("error", DecompressionBombWarning)`；超限（小檔巨像素，8200×8200 灰階 PNG）→413，不展開進記憶體。
+- 補測 `tests/test_cloud_map_upload_security.py`（6）：未授權大 body（403/401）、無 CL 超限、chunked 超限、偽造格式×2、bomb、合法上傳。
+
+### 四、console 校準 UX
+- **拖曳 clamp 到實際圖寬高**（`mcClampToImage(...,mapState.w,mapState.h)`）而非固定 65535。
+- **改 lat/lng 立即 redraw overlay**（原僅更 RMS）：輸入 handler 加 `redrawOverlay()`。真瀏覽器驗改 lat→marker cx 300→290.95 即時位移。
+
+### 五、Cloud Node Registry（§15，`cloud_api_v1.md` rev `-1`→`-2`，Owner G6）
+- **contract**：additive §15＋§10.4 `nodes` key＋changelog；明記 Owner G6 授權、僅新增 service-layer registry、wire/GATT/provisioning frozen 語意全不變。
+- **schema `field_nodes`**：`(field_id_hex,node_id) PK`；`node_id` u16、canonical `api_id=node-{node_id}`（＝§8.7 heartbeat `source_node_id`，合併鍵）、`display_name`、`install_lat_e7/lng_e7/accuracy_m`（可 null＝不可上圖）、`updated_ms`。
+- **API（field-scoped）**：`GET /nodes/registry`（owner/staff，**合併** registry 座標＋§8.7 health）、`PUT/DELETE /nodes/registry/{node_id}`（owner-only；node_id/座標範圍驗；archived→403）。跨 field 403、rows 不越 field。
+- **合併語意**：已註冊未收心跳→`health:null,never_seen:true`（可上圖）；有心跳未註冊→列 health 但 `install_*:null,mappable:false`（**地圖不虛構座標**）。
+- **app-bundle** additive `nodes`＝已註冊且有座標者（App overlay 只用權威安裝座標；health 不下發成員）。
+- **console**「節點部署登記」卡：owner 新增/編輯名稱＋座標、**從地圖選點**（`mcInverse`，需已校準）、退役、health 徽章；staff/member 唯讀（成員 401）；地圖疊加 node marker（只取有座標者）。
+- 補測 `tests/test_cloud_nodes_registry.py`（13）：CRUD/角色/跨 field 隔離/非法 node_id·座標/lone-coord/registered-never-seen/heartbeat 合併/unregistered-heartbeat 不產假 marker/app-bundle 只帶有座標/delete(204→404)/delete 後回退未註冊/archived 拒 mutation。
+
+### DoD / gates（gateway 側）
+- **GATE-GW**：`python -W error::ResourceWarning -m unittest discover -s tests` → **298 OK（skipped=1＝C4 bsim）**、0 ResourceWarning／tracemalloc clean（278→298＝+13 +6 +1）。
+- **JS conformance**：`node tests/js/map_calibration_conformance.js …` → exit 0（14/7/28/28）。
+- **DESIGN_LANGUAGE §6**：app.js/map_calibration.js/app.css/index.html 零 `://`／hex/rgb／`createElementNS`／emoji／gradient/CDN；`await fetch(` 仍 1；module 零 fetch。
+- **frozen 未授權修改＝空**：`API_V1.md`／`tokens.css`／`wire.py` 對 `2934d66` byte-identical；`cloud_api_v1.md` 依 **Owner G6** 才動（`-1`→`-2` 純 additive）；E1 三檔＋wire/GATT/provisioning 契約未動。
+- **真瀏覽器 D4（loopback:8112,cloud）**：map 頁 IgniMapCal 載入、0 console error；overlay 依共享變換畫 `mk node×1`（僅 node-7 有座標）＋`mk person×2`＋`mk sos×1`＋2 owner pins＋不確定圈；RMS「0.00 m」；node-7「電 82% · 在線」（health 合併）＋node-12「未上線」＋名稱「南口閘」UTF-8 正確；改 lat→marker 即時位移（redraw-on-edit 生效）。
+
+### deviation / BLOCKED
+- **deviation①**：`Pillow==12.1.1` cloud-form runtime（Owner 本輪接受；requirements.txt 已註記；附錄 F 追認）。
+- **deviation②**：app-bundle additive `nodes` 對成員下發節點固定安裝座標——與 GATT HELLO 11/12/13 既已本地廣播一致、非 PII（§12.2）；設計決定。
+- **BLOCKED: none。** 無需改任何 frozen wire/GATT/provisioning 欄位即完成。
+- next：回報 Codex 覆審 E7-follow-up（六項）。**不自行 sign-off、不開 EC、不宣稱 Stage E DONE／Exit。** E2 §10 真 VPS USER-GATE 仍待 Owner（與 E7 無關）。
+- commit：`[E7-follow-up] cloud node registry + real JS conformance + upload hardening + console UX @ 00bc55f` ＋ `docs: STATUS entry — E7-follow-up READY-FOR-REVIEW @ 00bc55f`。

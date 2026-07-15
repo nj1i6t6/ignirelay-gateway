@@ -167,6 +167,30 @@ class GatewaySyncEndpointTests(unittest.TestCase):
                              headers={"Authorization": f"Bearer {self.token}"})
         self.assertEqual(r.status_code, 400)
 
+    # ── batch body cap: 100 max-size C1 §8.2 records reach per-item (not the
+    #    control 64 KiB cap); only a body beyond the batch bound → reader 413 ──
+    def test_100_large_records_reach_per_item(self) -> None:
+        # 100 records each carrying a ~4 KiB payload (a realistic maximum, bounded
+        # by the envelope) → ~430 KB body, far over the 64 KiB CONTROL cap but a
+        # legal §8.2 batch. Must reach per-item validation (200 + 100 accepted).
+        big = {"blob": "x" * 4000}
+        batch = [event_obj(self._eid(i), payload=big) for i in range(100)]
+        r = self._sync(batch)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["accepted"], 100)
+
+    def test_body_over_batch_cap_is_reader_413(self) -> None:
+        # Auth passes first (valid token), THEN the streaming reader refuses a body
+        # beyond the batch bound — before buffering / JSON parse.
+        from ignirelay_gateway import cloud
+        over = cloud._BATCH_MAX_BODY_BYTES + 1
+        r = self.client.post(f"/api/v1/fields/{self.fid}/gateway-sync",
+                             content=b"\x00" * over,
+                             headers={"Authorization": f"Bearer {self.token}",
+                                      "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 413)
+        self.assertEqual(r.json()["error"], "payload_too_large")
+
     # ── results[i] ↔ events[i], ordered ──────────────────────────────────────
     def test_results_correspond_to_request_order(self) -> None:
         self._sync([event_obj(self._eid(1))])                  # pre-store #1

@@ -36,6 +36,15 @@ JOIN_REPLAY_WINDOW_MS = 48 * 60 * 60 * 1000
 _MAP_MAX_UPLOAD_BYTES = 8 * 1024 * 1024        # §10.1 hard cap on the raw upload
 _MAP_MAX_DECODE_PIXELS = 64_000_000            # decompression-bomb ceiling (§10.1)
 _JSON_MAX_BODY_BYTES = 64 * 1024               # §10.1 cap on a control JSON body
+# Batch endpoints (/ingest, /gateway-sync): the contract allows 1..100 items, each
+# derived from a decoded envelope ≤ 4096 bytes. A base64/JSON-wrapped item of that
+# size fits well under 8 KiB; derive the streaming cap so EVERY contract-legal
+# 100-item batch reaches per-item validation, while a body beyond it is still
+# streaming-413'd before buffering. Kept SEPARATE from the tight control cap so
+# raising it never loosens node/calibration/login/patch bodies (E3 §8 / E5 §8.2).
+_BATCH_MAX_ITEMS = 100
+_BATCH_MAX_ITEM_BYTES = 8 * 1024
+_BATCH_MAX_BODY_BYTES = _BATCH_MAX_ITEMS * _BATCH_MAX_ITEM_BYTES + 16 * 1024
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_WEBAPP = _REPO_ROOT / "webapp"
 _FID_RE = __import__("re").compile(r"^[0-9a-f]{32}$")
@@ -269,7 +278,9 @@ def _register_routes(app: FastAPI) -> None:
     @app.post("/api/v1/ingest")
     async def ingest(request: Request):  # noqa: ANN202
         _rate(request, "ingest_ip", _client_ip(request))
-        body = await _json_object(request)
+        # Batch cap (NOT the 64 KiB control cap): a legal 1..100-item batch must
+        # reach per-item verification; only a body beyond the batch bound → 413.
+        body = await _json_object(request, cap=_BATCH_MAX_BODY_BYTES)
         envelopes = body.get("envelopes")
         if not isinstance(envelopes, list) or not envelopes:
             raise ApiError(400, "bad_request", "envelopes must be a non-empty array")
@@ -313,7 +324,9 @@ def _register_routes(app: FastAPI) -> None:
             # Auth first, so batch handling is never revealed to an
             # unauthenticated caller (401 outranks 400/413).
             field = _require_gateway_sync(request, conn, fid)
-            body = await _json_object(request)
+            # Batch cap (NOT the 64 KiB control cap): a legal 1..100 C1 §8.2
+            # canonical-record batch must reach per-item validation (§8.2).
+            body = await _json_object(request, cap=_BATCH_MAX_BODY_BYTES)
             events = body.get("events")
             if not isinstance(events, list) or not events:
                 raise ApiError(400, "bad_request", "events must be a non-empty array")

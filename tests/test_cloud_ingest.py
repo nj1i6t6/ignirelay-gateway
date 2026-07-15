@@ -193,6 +193,36 @@ class CloudIngestTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/v1/ingest",
                          json={"nope": 1}).status_code, 400)
 
+    # ── batch body cap: a legal 100-item batch must NOT hit the control 64 KiB
+    #    JSON cap; only a body beyond the ingest-derived bound → streaming 413 ──
+    def test_large_legal_batch_reaches_per_item(self) -> None:
+        # 100 items × 2048 decoded bytes ≈ 274 KB body — far over the 64 KiB
+        # CONTROL cap but a contract-legal batch (E3 §8.1). It must reach per-item
+        # verification (HTTP 200 + 100 verdicts), NOT be refused by the JSON reader.
+        items = [H.b64(b"\x00" * 2048) for _ in range(100)]
+        r = self.client.post("/api/v1/ingest", json={"envelopes": items})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(r.json()["results"]), 100)
+        self.assertEqual(r.json()["rejected"], 100)        # each a per-item verdict
+
+    def test_batch_near_envelope_limit_reaches_per_item(self) -> None:
+        # Each item at the 4096-byte envelope ceiling (§8.1) — still per-item, and
+        # the ~550 KB body is under the batch bound, so never a reader 413.
+        items = [H.b64(b"\x00" * 4096) for _ in range(100)]
+        r = self.client.post("/api/v1/ingest", json={"envelopes": items})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(r.json()["results"]), 100)
+
+    def test_body_over_batch_cap_is_reader_413(self) -> None:
+        # Only a body beyond the ingest-derived bound is refused, and by the
+        # STREAMING reader (before buffering / JSON parse), not the item count.
+        from ignirelay_gateway import cloud
+        over = cloud._BATCH_MAX_BODY_BYTES + 1
+        r = self.client.post("/api/v1/ingest", content=b"\x00" * over,
+                             headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 413)
+        self.assertEqual(r.json()["error"], "payload_too_large")
+
     def test_mixed_batch_counters(self) -> None:
         good = H.make_envelope(self.secret, event_type=1, priority=1,
                                payload=H.sos_payload())

@@ -72,13 +72,14 @@ class CloudNodeRegistryTests(unittest.TestCase):
         self.assertTrue(e["registered"] and e["mappable"] and e["never_seen"])
         self.assertIsNone(e["health"])
 
-        # edit (same node_id upserts, not duplicates)
+        # edit (same node_id upserts, not duplicates). §15.3 presence-aware: this
+        # PUT omits install_accuracy_m, so the stored 8 is KEPT (not wiped to null).
         self._put_node(c, 7, {"display_name": "南口閘二", "install_lat_e7": 250000000,
                               "install_lng_e7": 1215000000})
         reg = self._registry(c).json()
         self.assertEqual(reg["total"], 1)
         self.assertEqual(reg["nodes"][0]["display_name"], "南口閘二")
-        self.assertIsNone(reg["nodes"][0]["install_accuracy_m"])
+        self.assertEqual(reg["nodes"][0]["install_accuracy_m"], 8)
 
     def test_registered_without_coordinate_is_not_mappable(self) -> None:
         c = self._owner()
@@ -91,6 +92,53 @@ class CloudNodeRegistryTests(unittest.TestCase):
         c = self._owner()
         self.assertEqual(self._put_node(c, 3, {"install_lat_e7": 250000000}).status_code, 400)
         self.assertEqual(self._put_node(c, 3, {"install_lng_e7": 1215000000}).status_code, 400)
+        # a lone coordinate is still rejected even when the other is explicit null.
+        self.assertEqual(self._put_node(
+            c, 3, {"install_lat_e7": 250000000, "install_lng_e7": None}).status_code, 400)
+
+    # ── §15.3 presence-aware partial update (absent=keep, null=clear) ─────────
+    def test_partial_update_keeps_unsent_fields(self) -> None:
+        c = self._owner()
+        self._put_node(c, 7, {"display_name": "南口閘", "install_lat_e7": 250339805,
+                              "install_lng_e7": 1215654177, "install_accuracy_m": 8})
+        # display_name-only edit keeps the coordinate + accuracy.
+        self._put_node(c, 7, {"display_name": "南口閘二"})
+        n = self._registry(c).json()["nodes"][0]
+        self.assertEqual(n["display_name"], "南口閘二")
+        self.assertEqual((n["install_lat_e7"], n["install_lng_e7"]), (250339805, 1215654177))
+        self.assertEqual(n["install_accuracy_m"], 8)
+        # coordinate-only edit (the "從地圖選點" body) keeps the name + accuracy.
+        self._put_node(c, 7, {"install_lat_e7": 251000000, "install_lng_e7": 1216000000})
+        n = self._registry(c).json()["nodes"][0]
+        self.assertEqual(n["display_name"], "南口閘二")            # name preserved
+        self.assertEqual(n["install_accuracy_m"], 8)               # accuracy preserved
+        self.assertEqual((n["install_lat_e7"], n["install_lng_e7"]), (251000000, 1216000000))
+
+    def test_explicit_null_clears_field(self) -> None:
+        c = self._owner()
+        self._put_node(c, 7, {"display_name": "南口閘", "install_lat_e7": 250339805,
+                              "install_lng_e7": 1215654177, "install_accuracy_m": 8})
+        # explicit null clears the name and (paired) coordinate; accuracy kept.
+        self._put_node(c, 7, {"display_name": None,
+                              "install_lat_e7": None, "install_lng_e7": None})
+        n = self._registry(c).json()["nodes"][0]
+        self.assertIsNone(n["display_name"])
+        self.assertIsNone(n["install_lat_e7"])
+        self.assertIsNone(n["install_lng_e7"])
+        self.assertFalse(n["mappable"])
+        self.assertEqual(n["install_accuracy_m"], 8)               # untouched (absent)
+
+    def test_sequential_single_field_updates_do_not_lose(self) -> None:
+        # Two back-to-back PUTs each carrying ONE distinct field must both persist
+        # (the atomic partial upsert has no read-modify-write gap to lose one).
+        c = self._owner()
+        self._put_node(c, 7, {"display_name": "初始"})
+        self._put_node(c, 7, {"install_accuracy_m": 12})
+        self._put_node(c, 7, {"install_lat_e7": 250000000, "install_lng_e7": 1215000000})
+        n = self._registry(c).json()["nodes"][0]
+        self.assertEqual(n["display_name"], "初始")
+        self.assertEqual(n["install_accuracy_m"], 12)
+        self.assertTrue(n["mappable"])
 
     def test_invalid_node_id_and_coords(self) -> None:
         c = self._owner()

@@ -677,10 +677,20 @@ fields: staff → `403` (owner-only reads, §4).
 
 Upsert one node. `node_id` in the path must be `1..65535` (else `400`). Body any
 subset of `{"display_name":…, "install_lat_e7":…, "install_lng_e7":…,
-"install_accuracy_m":…}` with §15.1 ranges; `install_lat_e7` and
-`install_lng_e7` must be supplied **together** (a lone coordinate → `400`).
-Response: the merged §15.2 node object for `node_id`. Owner-only mutation;
-`archived` → `403 field_closed` (§4).
+"install_accuracy_m":…}` with §15.1 ranges. The update is **presence-aware and
+atomic**:
+
+- A key **absent** from the body **keeps** the stored value (a partial edit — e.g.
+  「從地圖選點」sending only `install_lat_e7`/`install_lng_e7` — never wipes the
+  `display_name` or `install_accuracy_m`).
+- A key **present with `null`** **clears** that field.
+- A brand-new node (first upsert) defaults every absent field to `null`.
+
+`install_lat_e7` and `install_lng_e7` must be supplied **together** — either both
+present (both values, or both `null` to clear the position) or both absent; a lone
+coordinate → `400`. The upsert is a single statement, so concurrent single-field
+edits cannot lose one another. Response: the merged §15.2 node object for
+`node_id`. Owner-only mutation; `archived` → `403 field_closed` (§4).
 
 ### 15.4 `DELETE /api/v1/fields/{fid}/nodes/registry/{node_id}` (session, **owner only**)
 

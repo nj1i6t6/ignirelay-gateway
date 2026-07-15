@@ -84,6 +84,41 @@ class CloudMapUploadSecurityTests(unittest.TestCase):
         r = self._put(self._owner(), b"\x00" * (8 * 1024 * 1024 + 1))
         self.assertEqual(r.status_code, 413)
 
+    def test_single_oversized_chunk_is_413_without_buffering(self) -> None:
+        # A SINGLE frame larger than the whole cap must be refused BEFORE it is
+        # copied into our buffer (the check runs before the append). One 9 MiB
+        # chunk (not many small ones) → 413.
+        r = self._put(self._owner(), _stream(9 * 1024 * 1024, chunk=9 * 1024 * 1024))
+        self.assertEqual(r.status_code, 413, r.text)
+        self.assertEqual(r.json()["error"], "payload_too_large")
+
+    # ── control JSON bodies are bounded too (calibration / node registry) ─────
+    def _big_json(self, total: int = 128 * 1024):
+        return _stream(total)                          # junk bytes ≫ the 64 KiB cap
+
+    def test_unauth_large_json_body_is_auth_error_not_read(self) -> None:
+        # An unauthenticated caller streaming a huge JSON body to a control
+        # endpoint is refused by AUTH (401), never by the size path — proving auth
+        # runs before the body is read/parsed.
+        r = self.client.put(f"/api/v1/fields/{self.fid}/map/calibration",
+                            content=self._big_json(),
+                            headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 401, r.text)
+        r2 = self.client.put(f"/api/v1/fields/{self.fid}/nodes/registry/7",
+                             content=self._big_json(),
+                             headers={"Content-Type": "application/json"})
+        self.assertEqual(r2.status_code, 401)
+
+    def test_authed_oversized_json_body_is_413(self) -> None:
+        # An authenticated owner whose control body exceeds the 64 KiB cap is
+        # refused with 413 by the bounded reader before any JSON parse.
+        r = self.client.put(f"/api/v1/fields/{self.fid}/nodes/registry/7",
+                            content=self._big_json(),
+                            headers={"Content-Type": "application/json"},
+                            cookies=self._owner())
+        self.assertEqual(r.status_code, 413, r.text)
+        self.assertEqual(r.json()["error"], "payload_too_large")
+
     # ── declared MIME must match the actual decoded format ───────────────────
     def test_forged_format_is_415(self) -> None:
         c = self._owner()

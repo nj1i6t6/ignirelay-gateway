@@ -333,27 +333,32 @@ def node_api_id(node_id: int) -> str:
     return f"node-{node_id}"
 
 
+_NODE_COLS = ("display_name", "install_lat_e7", "install_lng_e7",
+              "install_accuracy_m")
+
+
 def upsert_field_node(conn: sqlite3.Connection, field_id_hex: str, node_id: int,
-                      *, display_name: Optional[str],
-                      install_lat_e7: Optional[int],
-                      install_lng_e7: Optional[int],
-                      install_accuracy_m: Optional[int], now_ms: int) -> None:
-    """Owner upsert of one node registry row (§15). The caller (cloud.py
-    `put_node`) has already range-validated node_id (1..65535) and the coordinate
-    triple — this only persists. install_* may be None (registered before a
-    coordinate is captured — not mappable yet, health still shows)."""
+                      *, fields: dict, now_ms: int) -> None:
+    """PRESENCE-AWARE owner upsert of one node registry row (§15.3). `fields`
+    holds ONLY the columns the request carried (validated by cloud.py
+    `_validate_node_body`); a column that is ABSENT from `fields` KEEPS its stored
+    value on an update and defaults to NULL on a brand-new insert, while a column
+    PRESENT with `None` explicitly clears it.
+
+    Atomic partial update: this is ONE `INSERT … ON CONFLICT DO UPDATE`
+    statement, so two concurrent single-field PUTs cannot lose an update through a
+    read-modify-write gap — the UPDATE only touches the supplied columns, so a
+    coordinate-only save never overwrites the name (and vice-versa)."""
+    insert_vals = [fields.get(c) for c in _NODE_COLS]
+    set_clauses = ["updated_ms=excluded.updated_ms"]
+    set_clauses += [f"{c}=excluded.{c}" for c in _NODE_COLS if c in fields]
     conn.execute(
         "INSERT INTO field_nodes (field_id_hex, node_id, display_name, "
         "install_lat_e7, install_lng_e7, install_accuracy_m, updated_ms) "
         "VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(field_id_hex, node_id) DO UPDATE SET "
-        "display_name=excluded.display_name, "
-        "install_lat_e7=excluded.install_lat_e7, "
-        "install_lng_e7=excluded.install_lng_e7, "
-        "install_accuracy_m=excluded.install_accuracy_m, "
-        "updated_ms=excluded.updated_ms",
-        (field_id_hex, node_id, display_name, install_lat_e7, install_lng_e7,
-         install_accuracy_m, now_ms),
+        + ", ".join(set_clauses),
+        (field_id_hex, node_id, *insert_vals, now_ms),
     )
     conn.commit()
 

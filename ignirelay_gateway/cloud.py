@@ -35,6 +35,7 @@ CLOUD_JOIN_HKDF_INFO = b"ignirelay/cloud-join/v1"
 JOIN_REPLAY_WINDOW_MS = 48 * 60 * 60 * 1000
 _MAP_MAX_UPLOAD_BYTES = 8 * 1024 * 1024        # §10.1 hard cap on the raw upload
 _MAP_MAX_DECODE_PIXELS = 64_000_000            # decompression-bomb ceiling (§10.1)
+_JSON_MAX_BODY_BYTES = 64 * 1024               # §10.1 cap on a control JSON body
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_WEBAPP = _REPO_ROOT / "webapp"
 _FID_RE = __import__("re").compile(r"^[0-9a-f]{32}$")
@@ -524,18 +525,22 @@ def _register_routes(app: FastAPI) -> None:
 
     @app.put("/api/v1/fields/{fid}/map/calibration")
     async def put_calibration(fid: str, request: Request):  # noqa: ANN202
-        body = await _json_object(request)
-        try:
-            points = map_calibration.parse_control_points(body.get("control_points"))
-        except ValueError as e:
-            raise ApiError(400, "bad_request", str(e))
         now = _now_ms()
         conn = _open_db(request)
         try:
-            # owner-only mutation; archived ⇒ 403 field_closed.
+            # AUTHENTICATE BEFORE READING / PARSING THE BODY (E7-follow-up upload
+            # hardening): owner-only mutation (archived ⇒ 403 field_closed). An
+            # unauthenticated / non-owner caller never gets us to read the body or
+            # run the fit — cookie/header auth reads no body, so it runs first.
             _require_field_role(request, conn, fid, owner_only=True, mutation=True)
             if cloudstore.get_field_map_meta(conn, fid) is None:
                 raise ApiError(409, "no_map")     # §10.3: calibrate needs a map
+            body = await _json_object(request)    # bounded read AFTER auth
+            try:
+                points = map_calibration.parse_control_points(
+                    body.get("control_points"))
+            except ValueError as e:
+                raise ApiError(400, "bad_request", str(e))
             # Validate by running the ONE normative fit (map_calibration_v1.md).
             res = map_calibration.fit_calibration(points)
             if not res.ok:
@@ -672,15 +677,18 @@ def _register_routes(app: FastAPI) -> None:
     async def put_node(fid: str, node_id: str, request: Request):  # noqa: ANN202
         cfg: GatewayConfig = request.app.state.config
         nid = _parse_int(node_id, "node_id", minimum=1, maximum=65535)
-        body = await _json_object(request)
-        name, lat, lng, acc = _validate_node_body(body)
         now = _now_ms()
         conn = _open_db(request)
         try:
+            # AUTHENTICATE BEFORE READING / PARSING THE BODY (E7-follow-up upload
+            # hardening): owner-only mutation (archived ⇒ 403 field_closed).
             _require_field_role(request, conn, fid, owner_only=True, mutation=True)
-            cloudstore.upsert_field_node(
-                conn, fid, nid, display_name=name, install_lat_e7=lat,
-                install_lng_e7=lng, install_accuracy_m=acc, now_ms=now)
+            body = await _json_object(request)    # bounded read AFTER auth
+            # PRESENCE-AWARE (§15.3): only the fields the body actually carries are
+            # updated; an ABSENT field keeps its stored value, an EXPLICIT null
+            # clears it — so "從地圖選點" (lat/lng only) never wipes the name/accuracy.
+            fields = _validate_node_body(body)
+            cloudstore.upsert_field_node(conn, fid, nid, fields=fields, now_ms=now)
             view = _node_registry_view(conn, cfg, fid, now)
         finally:
             conn.close()
@@ -976,30 +984,46 @@ def _node_registry_view(conn, cfg: GatewayConfig, fid: str,
     return out
 
 
-def _validate_node_body(body: dict) -> tuple:
-    """§15.3 node-registry PUT body validation. Returns
-    (display_name, install_lat_e7, install_lng_e7, install_accuracy_m) with every
-    value already range-checked, or raises `ApiError(400)`. The coordinate is
-    all-or-nothing (lat without lng is meaningless); accuracy is optional."""
+def _validate_node_body(body: dict) -> dict:
+    """§15.3 PRESENCE-AWARE node-registry PUT body validation. Returns a dict of
+    ONLY the columns the body actually carries (a key PRESENT ⇒ set to that value,
+    which may be an explicit `null` to CLEAR; a key ABSENT ⇒ the caller keeps the
+    stored value on upsert). Every present value is range-checked, else
+    `ApiError(400)`. The coordinate is all-or-nothing: `install_lat_e7` and
+    `install_lng_e7` must be supplied TOGETHER — either both present (both values,
+    or both null to clear the position) or both absent; a lone one → 400."""
     def _int_in(v, lo, hi) -> bool:
         return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
 
-    name = body.get("display_name")
-    if name is not None and (not isinstance(name, str) or len(name) > 64):
-        raise ApiError(400, "bad_request", "display_name must be ≤ 64 chars")
-    lat = body.get("install_lat_e7")
-    lng = body.get("install_lng_e7")
-    acc = body.get("install_accuracy_m")
-    if lat is not None and not _int_in(lat, -900000000, 900000000):
-        raise ApiError(400, "bad_request", "install_lat_e7 out of range")
-    if lng is not None and not _int_in(lng, -1800000000, 1800000000):
-        raise ApiError(400, "bad_request", "install_lng_e7 out of range")
-    if acc is not None and not _int_in(acc, 0, 100000):
-        raise ApiError(400, "bad_request", "install_accuracy_m out of range")
-    if (lat is None) != (lng is None):
+    out: dict = {}
+    if "display_name" in body:
+        name = body["display_name"]
+        if name is not None and (not isinstance(name, str) or len(name) > 64):
+            raise ApiError(400, "bad_request", "display_name must be ≤ 64 chars")
+        out["display_name"] = name
+    has_lat = "install_lat_e7" in body
+    has_lng = "install_lng_e7" in body
+    if has_lat != has_lng:
         raise ApiError(400, "bad_request",
                        "install_lat_e7 and install_lng_e7 must be set together")
-    return name, lat, lng, acc
+    if has_lat:                                    # both keys present
+        lat = body["install_lat_e7"]
+        lng = body["install_lng_e7"]
+        if (lat is None) != (lng is None):         # one null, one value → lone
+            raise ApiError(400, "bad_request",
+                           "install_lat_e7 and install_lng_e7 must be set together")
+        if lat is not None and not _int_in(lat, -900000000, 900000000):
+            raise ApiError(400, "bad_request", "install_lat_e7 out of range")
+        if lng is not None and not _int_in(lng, -1800000000, 1800000000):
+            raise ApiError(400, "bad_request", "install_lng_e7 out of range")
+        out["install_lat_e7"] = lat
+        out["install_lng_e7"] = lng
+    if "install_accuracy_m" in body:
+        acc = body["install_accuracy_m"]
+        if acc is not None and not _int_in(acc, 0, 100000):
+            raise ApiError(400, "bad_request", "install_accuracy_m out of range")
+        out["install_accuracy_m"] = acc
+    return out
 
 
 def _bundle_nodes(conn, fid: str) -> list[dict]:
@@ -1036,16 +1060,20 @@ def _calibration_full_response(points: list, updated_ms: int) -> dict:
     }
 
 
-async def _read_capped_body(request: Request, cap: int) -> bytes:
-    """Stream the request body, aborting with `413` as soon as it exceeds `cap`
-    bytes — WITHOUT ever buffering the whole thing. Bounds memory even when the
-    client sends no Content-Length or a chunked body whose declared length lies
-    (E7-follow-up upload hardening §10.1)."""
+async def _read_capped_body(request: Request, cap: int,
+                            message: str = "map must be ≤ 8 MiB") -> bytes:
+    """Stream the request body, aborting with `413` as soon as it WOULD exceed
+    `cap` bytes. The cap is checked BEFORE each chunk is appended, so an
+    oversized frame is never even copied into our buffer — a single 100 MiB chunk
+    is refused without a 100 MiB allocation on our side (the previous
+    `extend`-then-check let one giant chunk through before the check). Bounds
+    memory even when the client sends no Content-Length, or a chunked body whose
+    declared length lies (E7-follow-up upload hardening §10.1)."""
     buf = bytearray()
     async for chunk in request.stream():
+        if len(chunk) > cap - len(buf):
+            raise ApiError(413, "payload_too_large", message)
         buf.extend(chunk)
-        if len(buf) > cap:
-            raise ApiError(413, "payload_too_large", "map must be ≤ 8 MiB")
     return bytes(buf)
 
 
@@ -1129,8 +1157,14 @@ def _field_meta_obj(fid: str, field: dict, map_block: Optional[dict],
             "ecare": cloudstore.ecare_view(field)}
 
 
-async def _json_object(request: Request) -> dict:
-    raw = await request.body()
+async def _json_object(request: Request,
+                       cap: int = _JSON_MAX_BODY_BYTES) -> dict:
+    """Read + parse a JSON object body under a small hard cap. A control body
+    (calibration ≤10 points, a roster patch, a node upsert) is tiny; an oversized
+    one is refused with `413` via the streaming capped reader, so no absent
+    Content-Length / chunked body can make us buffer megabytes before parsing
+    (§10.1). Callers that must authenticate first do so BEFORE awaiting this."""
+    raw = await _read_capped_body(request, cap, message="request body too large")
     try:
         body = json.loads(raw) if raw else {}
     except json.JSONDecodeError:

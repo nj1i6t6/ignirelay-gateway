@@ -1165,3 +1165,28 @@ Codex E7-follow-up 覆審提 4 個阻擋，其中 3 個屬 gateway 側（另 1 �
 - **BLOCKED: none。** 無需改任何 frozen wire/GATT/provisioning 欄位即完成。
 - next：回報 Codex 最終覆審 E7-follow-up-2（雙 repo，四項）。**不自行 sign-off、不開 EC、不宣稱 Stage E DONE／Exit。** E2 §10 真 VPS USER-GATE 仍待 Owner（與 E7 無關）。
 - commit：`[E7-follow-up-2] node registry partial-update + body caps + auth-before-body @ aafceca` ＋ `docs: STATUS entry — E7-follow-up-2 READY-FOR-REVIEW @ aafceca`。
+
+## [2026-07-15] E7-follow-up-3 READY-FOR-REVIEW — per-endpoint JSON cap 修復 /ingest + /gateway-sync（gateway `a4f307b`；未 merge/push）
+
+Codex E7-follow-up-2 覆審：前四 blocker 已確認修正，但 follow-up-2 的 64 KiB `_json_object` 全域 cap 帶出 1 個 gateway-side P1。**保留 `aafceca`/`0e19f70`，新增 follow-up-3 functional + STATUS 兩段式；不 merge/push、不開 EC、不宣稱 E7 sign-off／Stage E DONE。**（另 1 個 P1 屬 App side，同輪 App repo 修。）
+
+### P1 — 64 KiB 全域 JSON cap 破壞 E3/E5 batch 契約
+- **問題**：follow-up-2 把 `_json_object` 全部套 64 KiB,連 `/api/v1/ingest`（E3 §8.1）與 `/gateway-sync`（E5 §8.2）都被限；契約合法批次（100 個、每個 decoded 2048 bytes 的 envelope ≈ 273,615 bytes）現在被 JSON reader 誤回 413,無法進入逐筆驗證。
+- **修法**：control JSON（node/calibration/login/patch/join/roster…）**維持** 64 KiB 緊 cap；`/ingest` 與 `/gateway-sync` 改走**獨立** batch cap（`_BATCH_MAX_BODY_BYTES`）—依契約推導：100 items × 每個 ≤4096-byte envelope（base64/JSON 包 ≤8 KiB）+ wrapper ＝約 816 KiB。契約內所有 100-item 合法批次皆能進逐筆 pipeline;只有超過 batch 界線的 body 才被拒,且由 **streaming reader**（append 前檢查、buffering/JSON parse 之前)回 413。
+- **未改**：1–100 item 規則、逐筆 reason、results↔request 對齊、任何 frozen API 語意。batch cap 與 control cap **分離**,提高 batch cap 不會鬆動 node/calibration/login 等 control body。
+
+### 補測（gateway,+5;`309` OK）
+- `test_cloud_ingest.py`（+3）：`test_large_legal_batch_reaches_per_item`（100×2048→200＋100 逐筆 verdict）、`test_batch_near_envelope_limit_reaches_per_item`（100×4096 邊界→逐筆）、`test_body_over_batch_cap_is_reader_413`（body 超 batch 界線→reader 413）。既有 `test_over_100_is_413`（101 item→413 count）不受影響。
+- `test_gateway_sync_endpoint.py`（+2）：`test_100_large_records_reach_per_item`（100 筆各帶 ~4 KiB payload→200＋100 accepted）、`test_body_over_batch_cap_is_reader_413`（認證後超界線→reader 413）。
+- control JSON >64 KiB → 413 由既有 `test_authed_oversized_json_body_is_413`（node）續守。
+
+### DoD / gates（gateway 側）
+- **GATE-GW**：`python -W error::ResourceWarning -m unittest discover -s tests` → **309 OK（skipped=1＝C4 bsim）**、0 ResourceWarning（304→309＝+5）。
+- **frozen 未授權修改＝空**：`API_V1.md`／`tokens.css`／`wire.py` 對 `2934d66` byte-identical；`cloud_api_v1.md` **本輪未動**（follow-up-2 的 §15.3 文義已 commit,無新變更）；webapp 本輪未動。JS conformance harness 沿用 exit0（生產 module 未動）。
+- 本輪 gateway 僅動 `cloud.py`＋2 測試檔。
+
+### deviation / BLOCKED
+- 沿用：**deviation①** `Pillow==12.1.1`；**deviation②** app-bundle additive `nodes`。
+- **BLOCKED: none。** 無需改任何 frozen wire/GATT/provisioning 欄位即完成。
+- next：回報 Codex 最終覆審 E7-follow-up-3（雙 repo,2 個 P1）。**不自行 sign-off、不開 EC、不宣稱 Stage E DONE／Exit。** E2 §10 真 VPS USER-GATE 仍待 Owner（與 E7 無關）。
+- commit：`[E7-follow-up-3] per-endpoint JSON cap — unbreak /ingest + /gateway-sync @ a4f307b` ＋ `docs: STATUS entry — E7-follow-up-3 READY-FOR-REVIEW @ a4f307b`。

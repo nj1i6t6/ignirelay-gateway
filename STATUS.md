@@ -1190,3 +1190,16 @@ Codex E7-follow-up-2 覆審：前四 blocker 已確認修正，但 follow-up-2 �
 - **BLOCKED: none。** 無需改任何 frozen wire/GATT/provisioning 欄位即完成。
 - next：回報 Codex 最終覆審 E7-follow-up-3（雙 repo,2 個 P1）。**不自行 sign-off、不開 EC、不宣稱 Stage E DONE／Exit。** E2 §10 真 VPS USER-GATE 仍待 Owner（與 E7 無關）。
 - commit：`[E7-follow-up-3] per-endpoint JSON cap — unbreak /ingest + /gateway-sync @ a4f307b` ＋ `docs: STATUS entry — E7-follow-up-3 READY-FOR-REVIEW @ a4f307b`。
+
+## [2026-07-15] ★ E7 sign-off — 自訂地圖校準服務 ACCEPTED（Codex final review PASS + Owner；gateway STATUS-only；未 merge/push）★
+
+Codex 最終覆審判定 **E7 PASS**。本 commit **僅記錄 sign-off,不改任何 code/spec/test**。
+
+- **E7 sign-off: 2026-07-15**
+- 接受 gateway functional commit chain：`b4e75d1`（E7）＋ `00bc55f`（follow-up）＋ `aafceca`（follow-up-2）＋ `a4f307b`（follow-up-3）。
+- 涵蓋：georeferencing 跨端一致（Dart/Python/JS 三獨立實作過同一份凍結 vectors）、PUT/GET map（Pillow 重編碼+剝 EXIF+sha256+雙認證+ETag/304）、PUT/GET calibration（fit 驗證/單源 control points/409 no_map/換圖清點）、console 校準 UI、cloud node registry（§15 presence-aware 原子 upsert）、上傳加固 §10.1、per-endpoint JSON cap（/ingest·/gateway-sync 不被 control 64 KiB cap 誤限）、body 邊界+認證先於讀 body。
+- **完整最終審查紀錄見 App repo `STATUS.md` 的 E7 sign-off 條目**（Codex 5 點確認＋獨立 gate：direct affected 44 passed / full flutter test 904 passed / frozen contract diff empty / 四 repo clean）。
+- gateway 側 gate 沿最後一輪：**GATE-GW 309 OK（skipped=1）**、0 ResourceWarning；frozen `API_V1.md`／`tokens.css`／`wire.py` 對 `2934d66` byte-identical；JS conformance harness exit0。
+- deviation 沿用：**①** `Pillow==12.1.1`（cloud runtime,附錄 F 追認）；**②** app-bundle additive `nodes`（對成員下發固定安裝座標,同 GATT HELLO 本地廣播、非 PII）。
+- **範圍限制（重要）**：E2 真 VPS USER-GATE 仍 pending,故僅記 **E7 sign-off,不記 STAGE-E-EXIT**。Stage E 本地功能開發 E1、E3–E7 至此全部完成;正式結案仍待 E2 VPS 實際部署驗收。下一可施工項＝**EC-1**。
+- commit：`docs: E7 sign-off — accept custom map services @ a4f307b`

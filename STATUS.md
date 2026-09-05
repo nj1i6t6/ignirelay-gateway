@@ -1203,3 +1203,14 @@ Codex 最終覆審判定 **E7 PASS**。本 commit **僅記錄 sign-off,不改任
 - deviation 沿用：**①** `Pillow==12.1.1`（cloud runtime,附錄 F 追認）；**②** app-bundle additive `nodes`（對成員下發固定安裝座標,同 GATT HELLO 本地廣播、非 PII）。
 - **範圍限制（重要）**：E2 真 VPS USER-GATE 仍 pending,故僅記 **E7 sign-off,不記 STAGE-E-EXIT**。Stage E 本地功能開發 E1、E3–E7 至此全部完成;正式結案仍待 E2 VPS 實際部署驗收。下一可施工項＝**EC-1**。
 - commit：`docs: E7 sign-off — accept custom map services @ a4f307b`
+
+
+## [2026-09-05] W1 review PASS @ 80b6d05
+
+- F10 and F20 accepted after independent code review and regression execution. Four follow-up blockers fixed: all-occupant anon8 checks plus unique index, immutable request replay binding/expiry, post-lock clock reread, and App malformed challenge handling (App e8f0e71).
+- Gateway suite: 359 total, 358 passed, 1 existing C4 live skipped. Additional signed request mutation, database uniqueness, and post-lock TTL probes passed. W1 suite contains 35 tests.
+- W0 v1.2 fixtures/interpreter in App baseline 8f05f6b. Anonymous SOS ingest remains supported. N1/N2/C1 remain open; no hardware sign-off.
+
+### Current State (2026-09-05)
+
+W1 PASS; W2 may start and W7 may build on the reviewed auth interface. Existing VPS/hardware acceptance remains pending. Local checkpoint only; no remote push.

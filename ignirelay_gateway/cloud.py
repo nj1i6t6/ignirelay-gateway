@@ -22,8 +22,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import (apistore, cloud_ingest, cloudauth, cloudstore, db, keys,
-               map_calibration)
+from . import (apistore, cloud_ingest, cloudauth, cloudstore, cloud_join, db,
+               keys, map_calibration)
 from .api import (ApiError, IgniJSONResponse, _error_response, _now_ms,
                   _parse_int, _STATUS_CODE_TO_ERROR)
 from .cloud_ingest import FieldVerifier
@@ -65,6 +65,7 @@ def create_cloud_app(cfg: GatewayConfig,
     app.state.login_throttle = cloudauth.LoginThrottle(
         rl["login_fail_window_s"], rl["login_fail_max"])
 
+    cfg.fields_by_tag()  # F20: refuse to start with ambiguous LoRa tags
     conn = db.connect(Path(cfg.db_path))
     cloudstore.init_cloud_schema(conn)
     conn.close()
@@ -360,24 +361,12 @@ def _register_routes(app: FastAPI) -> None:
         return {"results": results, "accepted": accepted,
                 "duplicates": duplicates, "rejected": rejected}
 
-    # ── join (no credential; join_mac is the proof) ──────────────────────────
-    @app.post("/api/v1/fields/{fid}/join")
-    async def join(fid: str, request: Request):  # noqa: ANN202
+    @app.post("/api/v1/fields/{fid}/join-challenge")
+    async def join_challenge(fid: str, request: Request):  # noqa: ANN202
         _rate(request, "join_ip", _client_ip(request))
         if not _FID_RE.match(fid):
             raise ApiError(404, "not_found")
         body = await _json_object(request)
-        try:
-            anon8 = bytes.fromhex(str(body["anon8"]))
-            pubkey = bytes.fromhex(str(body["author_pubkey"]))
-            ts_ms = int(body["ts_ms"])
-            join_mac = bytes.fromhex(str(body["join_mac"]))
-        except (KeyError, ValueError, TypeError):
-            raise ApiError(400, "bad_request", "malformed join body")
-        if len(anon8) != 8 or len(pubkey) != 32 or len(join_mac) != 32:
-            raise ApiError(400, "bad_request", "field length")
-        staff_token = body.get("staff_invite_token")
-
         cfg: GatewayConfig = request.app.state.config
         conn = _open_db(request)
         try:
@@ -386,29 +375,37 @@ def _register_routes(app: FastAPI) -> None:
                 raise ApiError(404, "not_found")
             if field["status"] not in ("created", "active"):
                 raise ApiError(403, "field_closed")
-            if abs(_now_ms() - ts_ms) > JOIN_REPLAY_WINDOW_MS:
-                raise ApiError(401, "join_rejected", "replay-window")
             secret = _field_secret(cfg, fid)
-            if secret is None or not _verify_join_mac(
-                    secret, fid, anon8, pubkey, ts_ms, join_mac):
+            if secret is None:
                 raise ApiError(401, "join_rejected")
-            role = "member"
-            if staff_token is not None:
-                digest = cloudstore.staff_token_digest(conn, fid)
-                if not isinstance(staff_token, str) or digest is None or \
-                        not cloudauth.token_matches(staff_token, digest):
-                    raise ApiError(403, "staff_token_invalid")
-                role = "staff"
-            member_token, mt_digest = cloudauth.new_token()
-            cloudstore.upsert_roster(conn, fid, pubkey.hex(), anon8.hex(), role,
-                                     _now_ms(), mt_digest)
-            eff_role = cloudstore.roster_row(conn, fid, pubkey.hex())["role"]
+            return cloud_join.issue_challenge(
+                conn, fid=fid, field_id=bytes.fromhex(fid), secret=secret,
+                body=body, clock=_now_ms)
         finally:
             conn.close()
-        return {"member_token": member_token, "role": eff_role,
-                "field": {"field_id_hex": fid, "name": field["name"],
-                          "status": field["status"]},
-                "policy": {"peer_visibility": field["peer_visibility"]}}
+
+    @app.post("/api/v1/fields/{fid}/join")
+    async def join(fid: str, request: Request):  # noqa: ANN202
+        _rate(request, "join_ip", _client_ip(request))
+        if not _FID_RE.match(fid):
+            raise ApiError(404, "not_found")
+        body = await _json_object(request)
+        cfg: GatewayConfig = request.app.state.config
+        conn = _open_db(request)
+        try:
+            field = cloudstore.get_field(conn, fid)
+            if field is None:
+                raise ApiError(404, "not_found")
+            if field["status"] not in ("created", "active"):
+                raise ApiError(403, "field_closed")
+            secret = _field_secret(cfg, fid)
+            if secret is None:
+                raise ApiError(401, "join_rejected")
+            return cloud_join.complete_join(
+                conn, fid=fid, field_id=bytes.fromhex(fid), secret=secret,
+                field_row=field, body=body, clock=_now_ms)
+        finally:
+            conn.close()
 
     # ── field metadata + config (session) ────────────────────────────────────
     @app.get("/api/v1/fields/{fid}")

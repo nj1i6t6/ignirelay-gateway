@@ -326,18 +326,8 @@ class CloudConsoleTests(unittest.TestCase):
         tok2 = self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate",
                                 cookies=c).json()["staff_invite_token"]
         self.assertNotEqual(tok1, tok2)
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        from ignirelay_gateway import cloud as _cloud
-        priv = Ed25519PrivateKey.generate()
-        pub = priv.public_key().public_bytes_raw()
-        anon8 = _s.token_bytes(8)
-        ts = H.now_ms()
-        mac = _cloud.join_mac(self.secret, self.fid, anon8, pub, ts)
-        r = self.client.post(f"/api/v1/fields/{self.fid}/join", json={
-            "anon8": anon8.hex(), "author_pubkey": pub.hex(), "ts_ms": ts,
-            "join_mac": mac.hex(), "staff_invite_token": tok1})
-        self.assertEqual(r.status_code, 403)
-        self.assertEqual(r.json()["error"], "staff_token_invalid")
+        with self.assertRaises(AssertionError):
+            H.join_member(self.client, self.fid, self.secret, staff_token=tok1)
 
     # ── staff rotate response carries NO QR SVG and NO field secret ──────────
     def test_rotate_response_has_no_qr_or_secret(self) -> None:

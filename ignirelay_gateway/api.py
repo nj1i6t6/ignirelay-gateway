@@ -115,6 +115,8 @@ def create_app(config: Optional[GatewayConfig] = None,
         from . import cloud
         return cloud.create_cloud_app(cfg, webapp_dir)
 
+    cfg.fields_by_tag()  # F20: refuse to start with ambiguous LoRa tags
+
     webapp = (webapp_dir or _DEFAULT_WEBAPP).resolve()
 
     app = FastAPI(

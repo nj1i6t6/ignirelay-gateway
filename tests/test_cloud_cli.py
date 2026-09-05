@@ -62,6 +62,47 @@ class CloudCliTests(unittest.TestCase):
         self.assertNotEqual(digest, out["staff_invite_token"])
         conn.close()
 
+    def test_field_add_tag_collision_fail_fast_no_secret_in_message(self) -> None:
+        import hashlib
+        seen = {}
+        pair = None
+        for i in range(1_000_000):
+            secret = hashlib.sha256(b"audit-only-field-" + str(i).encode()).digest()
+            tag = hashlib.sha256(secret).digest()[:4]
+            if tag in seen:
+                pair = (seen[tag], secret)
+                break
+            seen[tag] = secret
+        self.assertIsNotNone(pair)
+        existing, other = pair
+        cfg = GatewayConfig.load(self.cfgpath)
+        cfg.field_secrets_b64.append(base64.b64encode(existing).decode())
+        cfg.write(self.cfgpath)
+        fid_a = keys.derive_field_id(existing).hex()
+        conn = self._conn()
+        cloudstore.init_cloud_schema(conn)
+        cloudstore.add_field(conn, fid_a, "A", 1)
+        conn.close()
+        with mock.patch("ignirelay_gateway.cli.secrets.token_bytes",
+                        return_value=other):
+            ns = argparse.Namespace(
+                command="field-add", config=str(self.cfgpath), db=None,
+                name="B", base_url=None, qr_out=None)
+            with self.assertRaises(SystemExit) as ctx:
+                cli._cloud_command(ns, self.cfgpath)
+        msg = str(ctx.exception)
+        self.assertIn("field_tag collision", msg)
+        self.assertNotIn(base64.b64encode(other).decode(), msg)
+        self.assertNotIn(existing.hex(), msg)
+        self.assertNotIn(other.hex(), msg)
+        cfg2 = GatewayConfig.load(self.cfgpath)
+        self.assertEqual(len(cfg2.field_secrets_b64), 1)
+        conn = self._conn()
+        self.assertIsNone(cloudstore.get_field(
+            conn, keys.derive_field_id(other).hex()))
+        self.assertIsNotNone(cloudstore.get_field(conn, fid_a))
+        conn.close()
+
     def test_field_add_qr_payloads_with_base_url(self) -> None:
         out = _run("field-add", self.cfgpath, name="Depot B",
                    base_url="https://cloud.example.org")

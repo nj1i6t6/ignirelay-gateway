@@ -19,6 +19,13 @@ from typing import Any, Optional
 from . import apistore, cloud_ingest, db
 from .cloud_ingest import Canonical
 
+LEGACY_TOKEN_SENTINEL = __import__("hashlib").sha256(
+    b"ignirelay/legacy-revoked-member-token/v1").hexdigest()
+
+
+class BindingConflict(Exception):
+    """Proved anon8 is already bound to another proof-v1 pubkey."""
+
 VALID_STATUSES = ("created", "active", "closed", "archived")
 _LEGAL_TRANSITIONS = {
     ("created", "active"), ("active", "closed"),
@@ -133,7 +140,85 @@ def init_cloud_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE fields ADD COLUMN ecare_base_url TEXT")
     if "ecare_api_key" not in have_fields:
         conn.execute("ALTER TABLE fields ADD COLUMN ecare_api_key TEXT")
+    _migrate_join_proof(conn)
     conn.commit()
+
+
+def _migrate_join_proof(conn: sqlite3.Connection) -> None:
+    """W1 F10: proof_version, challenge tables, one-shot legacy token revoke."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS join_challenges (
+            challenge_id_hex TEXT PRIMARY KEY,
+            field_id_hex TEXT NOT NULL,
+            author_pubkey_hex TEXT NOT NULL,
+            anon8_hex TEXT NOT NULL,
+            action TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            nonce_hex TEXT NOT NULL,
+            expires_ms INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            replaced_by_hex TEXT,
+            request_id_hex TEXT NOT NULL,
+            created_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS join_challenge_requests (
+            field_id_hex TEXT NOT NULL,
+            request_id_hex TEXT NOT NULL,
+            author_pubkey_hex TEXT NOT NULL,
+            challenge_id_hex TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            PRIMARY KEY (field_id_hex, request_id_hex)
+        );
+        CREATE TABLE IF NOT EXISTS revoked_member_tokens (
+            field_id_hex TEXT NOT NULL,
+            token_sha256 TEXT NOT NULL,
+            revoked_ms INTEGER NOT NULL,
+            PRIMARY KEY (field_id_hex, token_sha256)
+        );
+        CREATE TABLE IF NOT EXISTS join_proof_meta (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
+        """
+    )
+    have_roster = {r[1] for r in conn.execute("PRAGMA table_info(roster)")}
+    if "proof_version" not in have_roster:
+        conn.execute(
+            "ALTER TABLE roster ADD COLUMN proof_version INTEGER NOT NULL DEFAULT 0"
+        )
+    done = conn.execute(
+        "SELECT v FROM join_proof_meta WHERE k = 'schema'").fetchone()
+    if done is None or done["v"] != "1":
+        now = 0
+        try:
+            from .api import _now_ms
+            now = _now_ms()
+        except Exception:
+            now = 0
+        rows = conn.execute(
+            "SELECT field_id_hex, member_token_sha256 FROM roster "
+            "WHERE proof_version = 0 AND member_token_sha256 != ?",
+            (LEGACY_TOKEN_SENTINEL,),
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_member_tokens "
+                "(field_id_hex, token_sha256, revoked_ms) VALUES (?, ?, ?)",
+                (r["field_id_hex"], r["member_token_sha256"], now),
+            )
+        conn.execute(
+            "UPDATE roster SET member_token_sha256 = ? WHERE proof_version = 0",
+            (LEGACY_TOKEN_SENTINEL,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO join_proof_meta (k, v) VALUES ('schema', '1')"
+        )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS roster_proof_v1_anon8 "
+        "ON roster(field_id_hex, anon8) "
+        "WHERE proof_version >= 1 AND anon8 IS NOT NULL"
+    )
 
 
 # ── fields ───────────────────────────────────────────────────────────────────
@@ -524,21 +609,44 @@ def roster_row(conn: sqlite3.Connection, field_id_hex: str,
 def upsert_roster(conn: sqlite3.Connection, field_id_hex: str,
                   author_pubkey_hex: str, anon8: str, role: str, joined_ms: int,
                   member_token_digest: str) -> None:
-    """Join upsert (§6.1). Re-join never downgrades an existing staff row and
-    always rotates the member_token (previous digest overwritten)."""
+    """Legacy helper. W1 join uses apply_proved_roster (no inner commit)."""
+    apply_proved_roster(conn, field_id_hex, author_pubkey_hex, anon8, role,
+                        joined_ms, member_token_digest)
+    conn.commit()
+
+
+def apply_proved_roster(conn: sqlite3.Connection, field_id_hex: str,
+                        author_pubkey_hex: str, anon8: str, role: str,
+                        joined_ms: int, member_token_digest: str) -> None:
+    """Proof-v1 roster write. MUST NOT commit — caller owns the transaction."""
+    occupiers = conn.execute(
+        "SELECT author_pubkey_hex, proof_version FROM roster "
+        "WHERE field_id_hex = ? AND anon8 = ? AND author_pubkey_hex != ?",
+        (field_id_hex, anon8, author_pubkey_hex),
+    ).fetchall()
+    if any(int(r["proof_version"] or 0) >= 1 for r in occupiers):
+        raise BindingConflict()
+    if occupiers:
+        conn.execute(
+            "UPDATE roster SET anon8 = NULL WHERE field_id_hex = ? AND "
+            "anon8 = ? AND author_pubkey_hex != ?",
+            (field_id_hex, anon8, author_pubkey_hex),
+        )
     existing = roster_row(conn, field_id_hex, author_pubkey_hex)
     if existing is not None and existing["role"] == "staff":
-        role = "staff"  # never downgrade
+        role = "staff"
+    note = existing["note"] if existing else None
     conn.execute(
         "INSERT INTO roster (field_id_hex, author_pubkey_hex, anon8, role, "
-        "joined_ms, note, member_token_sha256) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "joined_ms, note, member_token_sha256, proof_version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1) "
         "ON CONFLICT(field_id_hex, author_pubkey_hex) DO UPDATE SET "
         "anon8 = excluded.anon8, role = excluded.role, "
-        "member_token_sha256 = excluded.member_token_sha256",
-        (field_id_hex, author_pubkey_hex, anon8, role, joined_ms,
-         existing["note"] if existing else None, member_token_digest),
+        "member_token_sha256 = excluded.member_token_sha256, "
+        "proof_version = 1",
+        (field_id_hex, author_pubkey_hex, anon8, role, joined_ms, note,
+         member_token_digest),
     )
-    conn.commit()
 
 
 def roster_by_member_token(conn: sqlite3.Connection, field_id_hex: str,
@@ -547,10 +655,21 @@ def roster_by_member_token(conn: sqlite3.Connection, field_id_hex: str,
     (§10.4 app-bundle auth). The stored value is the SHA-256 digest only; a
     rotated-away token no longer matches any row. None ⇒ 401."""
     from . import cloudauth
+    digest = cloudauth.token_digest(token)
+    revoked = conn.execute(
+        "SELECT 1 FROM revoked_member_tokens WHERE field_id_hex = ? AND "
+        "token_sha256 = ?", (field_id_hex, digest)).fetchone()
+    if revoked is not None:
+        return None
     r = conn.execute(
         "SELECT * FROM roster WHERE field_id_hex = ? AND member_token_sha256 = ?",
-        (field_id_hex, cloudauth.token_digest(token))).fetchone()
-    return dict(r) if r else None
+        (field_id_hex, digest)).fetchone()
+    if r is None:
+        return None
+    row = dict(r)
+    if int(row.get("proof_version") or 0) < 1:
+        return None
+    return row
 
 
 def list_roster(conn: sqlite3.Connection, field_id_hex: str) -> list[dict]:

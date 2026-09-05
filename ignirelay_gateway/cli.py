@@ -34,7 +34,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import cloudauth, cloudstore, fieldqr, keys
-from .config import DEFAULT_CONFIG_PATH, GatewayConfig, init_config
+from .config import (
+    DEFAULT_CONFIG_PATH, FieldTagCollisionError, GatewayConfig, init_config,
+)
 from .db import (
     DEFAULT_DB,
     connect,
@@ -187,6 +189,11 @@ def _cloud_dispatch(args, config_path: Path, cfg, conn, now: int) -> int:
         if cloudstore.get_field(conn, fid) is not None:
             raise SystemExit(f"field {fid} already exists")
         cfg.field_secrets_b64.append(base64.b64encode(secret).decode())
+        try:
+            cfg.fields_by_tag()  # F20: provision must fail-fast on tag collision
+        except FieldTagCollisionError as exc:
+            cfg.field_secrets_b64.pop()
+            raise SystemExit(str(exc)) from exc
         cfg.write(config_path)
         cloudstore.add_field(conn, fid, args.name, now)
         staff_plain, staff_digest = cloudauth.new_token()

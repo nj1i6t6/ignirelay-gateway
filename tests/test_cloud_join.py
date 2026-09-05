@@ -35,27 +35,28 @@ class CloudJoinTests(unittest.TestCase):
         return body
 
     def test_member_join_ok(self) -> None:
+        _priv, _pub, _anon, token = H.join_member(
+            self.client, self.fid, self.secret)
+        self.assertTrue(token)
+
+    def test_hmac_only_is_join_proof_required(self) -> None:
         r = self.client.post(f"/api/v1/fields/{self.fid}/join",
                              json=self._join_body())
-        self.assertEqual(r.status_code, 200, r.text)
-        body = r.json()
-        self.assertEqual(body["role"], "member")
-        self.assertTrue(body["member_token"])
-        self.assertEqual(body["field"]["field_id_hex"], self.fid)
-        self.assertEqual(body["policy"]["peer_visibility"], "all")
+        self.assertEqual(r.status_code, 401, r.text)
+        self.assertEqual(r.json()["error"], "join_proof_required")
 
     def test_bad_join_mac_401(self) -> None:
         r = self.client.post(f"/api/v1/fields/{self.fid}/join",
                              json=self._join_body(mac=b"\x00" * 32))
         self.assertEqual(r.status_code, 401)
-        self.assertEqual(r.json()["error"], "join_rejected")
+        self.assertEqual(r.json()["error"], "join_proof_required")
 
     def test_replay_window_401(self) -> None:
         old = H.now_ms() - 3 * 86_400_000
         r = self.client.post(f"/api/v1/fields/{self.fid}/join",
                              json=self._join_body(ts_ms=old))
         self.assertEqual(r.status_code, 401)
-        self.assertEqual(r.json()["error"], "join_rejected")
+        self.assertEqual(r.json()["error"], "join_proof_required")
 
     def test_unknown_field_404(self) -> None:
         r = self.client.post("/api/v1/fields/" + "0" * 32 + "/join",
@@ -80,15 +81,19 @@ class CloudJoinTests(unittest.TestCase):
                                cookies=H.sess(sid)).json()
         token = rot["staff_invite_token"]
 
-        good = self.client.post(f"/api/v1/fields/{self.fid}/join",
-                                json=self._join_body(staff_token=token))
-        self.assertEqual(good.status_code, 200)
-        self.assertEqual(good.json()["role"], "staff")
+        _p, _pub, _a, mtok = H.join_member(
+            self.client, self.fid, self.secret, staff_token=token)
+        conn = __import__("ignirelay_gateway.db", fromlist=["db"]).connect
+        from ignirelay_gateway import cloudstore, db
+        c = db.connect(__import__("pathlib").Path(self.cfg.db_path))
+        row = cloudstore.roster_row(c, self.fid, _pub.hex())
+        c.close()
+        self.assertEqual(row["role"], "staff")
+        self.assertTrue(mtok)
 
-        bad = self.client.post(f"/api/v1/fields/{self.fid}/join",
-                               json=self._join_body(staff_token="wrong-token"))
-        self.assertEqual(bad.status_code, 403)
-        self.assertEqual(bad.json()["error"], "staff_token_invalid")
+        with self.assertRaises(AssertionError):
+            H.join_member(self.client, self.fid, self.secret,
+                          staff_token="wrong-token")
 
     def test_staff_token_rotation_invalidates_old(self) -> None:
         H.add_owner(self.cfg, "owner1", self.fid, "owner")
@@ -98,24 +103,15 @@ class CloudJoinTests(unittest.TestCase):
         # rotate again → old token must stop granting roster-staff.
         self.client.post(f"/api/v1/fields/{self.fid}/staff-token/rotate",
                          cookies=H.sess(sid))
-        r = self.client.post(f"/api/v1/fields/{self.fid}/join",
-                             json=self._join_body(staff_token=old))
-        self.assertEqual(r.status_code, 403)
-        self.assertEqual(r.json()["error"], "staff_token_invalid")
+        with self.assertRaises(AssertionError):
+            H.join_member(self.client, self.fid, self.secret, staff_token=old)
 
     def test_rejoin_rotates_member_token(self) -> None:
-        b = self._join_body()
-        t1 = self.client.post(f"/api/v1/fields/{self.fid}/join", json=b).json()
-        # same anon8/pubkey/ts but re-mint — actually re-join with a fresh ts.
-        b2 = dict(b)
-        b2["ts_ms"] = H.now_ms()
-        import ignirelay_gateway.cloud as C
-        b2["join_mac"] = C.join_mac(self.secret, self.fid,
-                                    bytes.fromhex(b["anon8"]),
-                                    bytes.fromhex(b["author_pubkey"]),
-                                    b2["ts_ms"]).hex()
-        t2 = self.client.post(f"/api/v1/fields/{self.fid}/join", json=b2).json()
-        self.assertNotEqual(t1["member_token"], t2["member_token"])
+        priv, pub, anon, t1 = H.join_member(self.client, self.fid, self.secret)
+        _p, _pub, _a, t2 = H.join_member(
+            self.client, self.fid, self.secret, priv=priv,
+            anon16=bytes.fromhex(anon + "00" * 8))
+        self.assertNotEqual(t1, t2)
 
 
 if __name__ == "__main__":

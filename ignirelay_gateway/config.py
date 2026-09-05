@@ -29,6 +29,18 @@ from pathlib import Path
 
 from .wire import LoraField
 
+
+class FieldTagCollisionError(ValueError):
+    """Two distinct field_id values hashed to the same 4-byte LoRa tag."""
+
+    def __init__(self, tag_hex: str, field_ids: list[str]):
+        self.tag_hex = tag_hex
+        self.field_ids = list(field_ids)
+        ids = ",".join(sorted(self.field_ids))
+        super().__init__(
+            f"field_tag collision tag={tag_hex} field_ids={ids}"
+        )
+
 DEFAULT_CONFIG_PATH = Path("gateway_config.json")
 DEFAULT_DB_PATH = "data/gateway.sqlite"
 _ADMIN_TOKEN_BYTES = 32
@@ -131,7 +143,9 @@ class GatewayConfig:
 
     @classmethod
     def load(cls, path: Path) -> "GatewayConfig":
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        cfg = cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        cfg.fields_by_tag()  # fail-fast on tag collision at load/reload
+        return cfg
 
     def to_dict(self) -> dict:
         return {
@@ -190,12 +204,23 @@ class GatewayConfig:
 
     # -- derived material ------------------------------------------------------
     def fields_by_tag(self) -> dict[bytes, LoraField]:
-        """field_tag → LoraField for every configured secret (derived, not stored)."""
+        """field_tag → LoraField. Distinct field_ids that share a tag fail-fast
+        (W1 / F20). Identical field_id repeated in config is deduped. Errors
+        list public field ids only — never the secret."""
         out: dict[bytes, LoraField] = {}
         for b64 in self.field_secrets_b64:
             secret = base64.b64decode(b64)
             lf = LoraField.from_secret(secret)
-            out[lf.field_tag] = lf
+            prior = out.get(lf.field_tag)
+            if prior is None:
+                out[lf.field_tag] = lf
+                continue
+            if prior.field_id == lf.field_id:
+                continue
+            raise FieldTagCollisionError(
+                lf.field_tag.hex(),
+                [prior.field_id.hex(), lf.field_id.hex()],
+            )
         return out
 
 

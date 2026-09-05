@@ -12,7 +12,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from ignirelay_gateway import api, cloud, cloudauth, cloudstore, db, envelope, keys
+from ignirelay_gateway import api, cloud, cloud_join, cloudauth, cloudstore, db, envelope, keys
 from ignirelay_gateway import cloud_ingest
 from ignirelay_gateway.config import GatewayConfig
 
@@ -112,11 +112,31 @@ def join_member(client, fid: str, secret: bytes, *,
     anon8 = anon16[:8]
     ts = now_ms()
     mac = cloud.join_mac(secret, fid, anon8, pub, ts)
-    body = {"anon8": anon8.hex(), "author_pubkey": pub.hex(), "ts_ms": ts,
-            "join_mac": mac.hex()}
+    action = "staff-join" if staff_token is not None else "join"
+    request_id = secrets.token_bytes(16)
+    fid_b = bytes.fromhex(fid)
+    chal_in = cloud_join.challenge_request_input(
+        fid_b, anon8, pub, ts, action, request_id)
+    chal_body = {
+        "anon8": anon8.hex(), "author_pubkey": pub.hex(), "ts_ms": ts,
+        "action": action, "join_mac": mac.hex(),
+        "request_sig": priv.sign(chal_in).hex(),
+        "request_id": request_id.hex(),
+    }
+    cr = client.post(f"/api/v1/fields/{fid}/join-challenge", json=chal_body)
+    assert cr.status_code == 200, cr.text
+    ch = cr.json()
+    proof_in = cloud_join.proof_input(
+        fid_b, anon8, pub, bytes.fromhex(ch["nonce"]), ch["ts_ms"], ch["action"])
+    join_body = {
+        "anon8": anon8.hex(), "author_pubkey": pub.hex(), "ts_ms": ch["ts_ms"],
+        "action": ch["action"], "join_mac": mac.hex(),
+        "challenge_id": ch["challenge_id"],
+        "possession_sig": priv.sign(proof_in).hex(),
+    }
     if staff_token is not None:
-        body["staff_invite_token"] = staff_token
-    r = client.post(f"/api/v1/fields/{fid}/join", json=body)
+        join_body["staff_invite_token"] = staff_token
+    r = client.post(f"/api/v1/fields/{fid}/join", json=join_body)
     assert r.status_code == 200, r.text
     return priv, pub, anon8.hex(), r.json()["member_token"]
 

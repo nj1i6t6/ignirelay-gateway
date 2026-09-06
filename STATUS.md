@@ -1211,6 +1211,15 @@ Codex 最終覆審判定 **E7 PASS**。本 commit **僅記錄 sign-off,不改任
 - Gateway suite: 359 total, 358 passed, 1 existing C4 live skipped. Additional signed request mutation, database uniqueness, and post-lock TTL probes passed. W1 suite contains 35 tests.
 - W0 v1.2 fixtures/interpreter in App baseline 8f05f6b. Anonymous SOS ingest remains supported. N1/N2/C1 remain open; no hardware sign-off.
 
-### Current State (2026-09-05)
+## [2026-09-06] W3 software review PASS @ a09cce0
 
-W1 PASS; W2 may start and W7 may build on the reviewed auth interface. Existing VPS/hardware acceptance remains pending. Local checkpoint only; no remote push.
+- Accepted F11/F12 Gateway software changes with App e611e6e: author HLC and subject survive envelope ingest, API export and gateway-sync; duplicate records can recover missing metadata without rewriting canonical payloads. Compact-to-author correlation requires a unique proof-v1 roster binding in the same field; self-reported Presence anon and legacy proof-v0 are not proof.
+- SOS current state keeps the known-HLC W0 winner and unresolved unknown-HLC SOS separately. A dated SOS/SAFE pair cannot discard an undated SOS. Once its HLC is recovered, state is recomputed using W0.
+- Independent final validation: python -m unittest discover -s tests = 380 total, 379 passed, 1 existing C4 live skipped; exit 0. Full App Flutter = 992 passed, 3 skipped, 0 failed. App strict layers/targeted analysis and both repo diff checks passed.
+- Independent HTTP matrix: 72 scenarios (6 event-id orders x 6 arrival orders x 2 HLC recoveries), 216 authenticated active-state checks. Includes SAFE sighting duplicate, unresolved SOS retention, recovery newer than SAFE and recovery older than SAFE. All passed.
+- Local functional checkpoints: Gateway a09cce0 and App e611e6e; App acceptance STATUS 649a517. W4 construction released under the existing W0/native contract; it requires a separate review.
+- N1/N2/C1, three-phone intermittent relay, RF, physical restart/power-loss and real-device GPS remain open. Software acceptance is not hardware sign-off. No remote push.
+
+### Current State (2026-09-06)
+
+W1 PASS; W2 App software PASS; W3 software PASS @ Gateway a09cce0 / App e611e6e. W4 construction released, not yet reviewed. Existing VPS/hardware gates and N1/N2/C1 remain open. Accepted changes have local functional and STATUS checkpoints; no remote push.

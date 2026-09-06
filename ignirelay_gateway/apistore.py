@@ -34,7 +34,8 @@ _ACTIVE_SAFETY = (3, 4)  # injured / trapped (API_V1.md §7.4 / §8.4)
 _EVENT_COLS = (
     "event_id, event_type, priority, first_seen_at, last_seen_at, "
     "source_node_id, last_hop_node_id, payload_json, anon8, safety_state, "
-    "lat_1e7, lng_1e7, acc_m"
+    "lat_1e7, lng_1e7, acc_m, field_id_hex, created_ms, created_counter, "
+    "author_subject"
 )
 
 # CSV export header (API_V1.md §8.8 — fixed order, epoch-ms times).
@@ -87,7 +88,58 @@ def event_object(row: sqlite3.Row) -> dict[str, Any]:
         "lng_1e7": row["lng_1e7"],
         "acc_m": row["acc_m"],
         "payload": _payload(row["payload_json"]),
+        "created_ms": _row_opt(row, "created_ms"),
+        "created_counter": _row_opt(row, "created_counter"),
+        "author_subject": _row_opt(row, "author_subject"),
     }
+
+
+def _row_opt(row: sqlite3.Row, name: str) -> Any:
+    try:
+        return row[name]
+    except (IndexError, KeyError):
+        return None
+
+
+def _hlc_known(o: dict[str, Any]) -> bool:
+    v = o.get("_created_ms")
+    if v is None:
+        v = o.get("created_ms")
+    return v is not None
+
+
+def _eid_less(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    try:
+        ea = bytes.fromhex(str(a.get("event_id") or ""))
+        eb = bytes.fromhex(str(b.get("event_id") or ""))
+    except ValueError:
+        return str(a.get("event_id") or "") < str(b.get("event_id") or "")
+    return ea < eb
+
+
+def _is_active_sos(o: dict[str, Any]) -> bool:
+    return o.get("safety_state") in _ACTIVE_SAFETY
+
+
+def _w0_beats(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """W0 among two dated events: created_ms, counter, envelope_id unsigned ASC."""
+    ams = int(a.get("_created_ms") or a.get("created_ms") or 0)
+    bms = int(b.get("_created_ms") or b.get("created_ms") or 0)
+    if ams != bms:
+        return ams > bms
+    actr = int(a.get("_created_counter") or a.get("created_counter") or 0)
+    bctr = int(b.get("_created_counter") or b.get("created_counter") or 0)
+    if actr != bctr:
+        return actr > bctr
+    return _eid_less(a, b)
+
+
+def _better_unknown_sos(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    sa = int(a.get("safety_state") or 0)
+    sb = int(b.get("safety_state") or 0)
+    if sa != sb:
+        return sa > sb
+    return _eid_less(a, b)
 
 
 # ── filter validation (API_V1.md §6 / §7.2 / §7.3) ───────────────────────────
@@ -196,7 +248,14 @@ def event_detail(conn: sqlite3.Connection, event_id: str,
     return {"event": event_object(row), "routes": routes, "packets": packets}
 
 
-# ── SOS active (LWW by gateway receive time — API_V1.md §8.4 / §10.2) ─────────
+# ── SOS active (author HLC current-state — API_V1.md §8.4 / W0) ───────────────
+#
+# Each subject keeps TWO accumulators:
+#   • known: W0 winner among events that have author HLC
+#   • unknown_sos: an SOS whose chronology is still missing
+# A dated SOS/SAFE must not evict an undated SOS; a later dated SAFE can
+# only resolve the dated winner. The undated SOS stays active until its
+# HLC is backfilled and W0 can be re-run.
 def sos_active(conn: sqlite3.Connection, now_ms: int,
                field_id_hex: Optional[str] = None) -> list[dict[str, Any]]:
     fclause, fparams = _field_clause(field_id_hex)
@@ -204,29 +263,62 @@ def sos_active(conn: sqlite3.Connection, now_ms: int,
     rows = conn.execute(
         f"SELECT {_EVENT_COLS} FROM events "
         f"WHERE event_type = 'SOS' AND anon8 IS NOT NULL{extra} "
-        "ORDER BY first_seen_at ASC, event_id ASC", fparams
+        "ORDER BY event_id ASC", fparams
     )
-    latest: dict[str, dict[str, Any]] = {}
+    slots: dict[str, dict[str, Any]] = {}
     for r in rows:
         o = event_object(r)
-        latest[o["anon8"]] = o  # ascending scan ⇒ last write = latest per anon8
+        o["_created_ms"] = _row_opt(r, "created_ms")
+        o["_created_counter"] = _row_opt(r, "created_counter")
+        o["_field_id_hex"] = _row_opt(r, "field_id_hex")
+        o["_author_subject"] = _row_opt(r, "author_subject")
+        subject = db.trusted_author_subject(
+            conn, o.get("_field_id_hex"), o.get("_author_subject"), o.get("anon8"))
+        if not subject:
+            continue
+        key = f"{o.get('_field_id_hex') or ''}|{subject}"
+        slot = slots.setdefault(key, {"known": None, "unknown_sos": None})
+        if _hlc_known(o):
+            prev = slot["known"]
+            if prev is None or _w0_beats(o, prev):
+                slot["known"] = o
+        elif _is_active_sos(o):
+            prev_u = slot["unknown_sos"]
+            if prev_u is None or _better_unknown_sos(o, prev_u):
+                slot["unknown_sos"] = o
     active = []
-    for o in latest.values():
-        if o["safety_state"] in _ACTIVE_SAFETY:
-            active.append({
-                "event_id": o["event_id"],
-                "anon8": o["anon8"],
-                "safety_state": o["safety_state"],
-                "safety_label": o["safety_label"],
-                "lat_1e7": o["lat_1e7"],
-                "lng_1e7": o["lng_1e7"],
-                "acc_m": o["acc_m"],
-                "first_seen_ms": o["first_seen_ms"],
-                "last_seen_ms": o["last_seen_ms"],
-                "source_node": o["source_node"],
-                "last_hop": o["last_hop"],
-                "elapsed_s": max(0, (now_ms - o["first_seen_ms"]) // 1000),
-            })
+    for slot in slots.values():
+        known = slot["known"]
+        unknown_sos = slot["unknown_sos"]
+        if unknown_sos is not None:
+            o = unknown_sos
+            if known is not None and _is_active_sos(known):
+                ks = int(known.get("safety_state") or 0)
+                us = int(unknown_sos.get("safety_state") or 0)
+                if ks > us:
+                    o = known
+        elif known is not None and _is_active_sos(known):
+            o = known
+        else:
+            continue
+        o.pop("_created_ms", None)
+        o.pop("_created_counter", None)
+        o.pop("_field_id_hex", None)
+        o.pop("_author_subject", None)
+        active.append({
+            "event_id": o["event_id"],
+            "anon8": o["anon8"],
+            "safety_state": o["safety_state"],
+            "safety_label": o["safety_label"],
+            "lat_1e7": o["lat_1e7"],
+            "lng_1e7": o["lng_1e7"],
+            "acc_m": o["acc_m"],
+            "first_seen_ms": o["first_seen_ms"],
+            "last_seen_ms": o["last_seen_ms"],
+            "source_node": o["source_node"],
+            "last_hop": o["last_hop"],
+            "elapsed_s": max(0, (now_ms - o["first_seen_ms"]) // 1000),
+        })
     active.sort(key=lambda a: (-a["safety_state"], a["first_seen_ms"]))
     return active
 

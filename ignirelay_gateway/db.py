@@ -25,8 +25,85 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from . import envelope as ev
 from . import wire
 from .wire import LoraField
+
+
+def envelope_author_subject(author_key: bytes) -> str:
+    """LWW subject for a verified EventEnvelope v3 (Ed25519 author_key)."""
+    return "ak:" + author_key.hex()
+
+
+def compact_author_subject(anon8: Optional[str]) -> Optional[str]:
+    """LWW subject for a compact/LoRa frame: the only identity on that wire.
+
+    Compact STATUS/SOS has no Ed25519 author. Grouping by display anon8 is
+    defined here as the compact-wire subject — not interchangeable with
+    envelope `ak:` subjects.
+    """
+    if not anon8:
+        return None
+    return "a8:" + anon8
+
+
+def lww_author_subject(author_subject: Optional[str],
+                       anon8: Optional[str]) -> Optional[str]:
+    """Prefer the stored verified subject; fall back to compact anon8."""
+    if author_subject:
+        return author_subject
+    return compact_author_subject(anon8)
+
+
+def trusted_author_subject(conn: sqlite3.Connection,
+                           field_id_hex: Optional[str],
+                           author_subject: Optional[str],
+                           anon8: Optional[str]) -> Optional[str]:
+    """LWW subject after trusted compact↔envelope correlation.
+
+    Envelope `ak:` is canonical. Compact `a8:` is rewritten to `ak:` only
+    when exactly one possession-proof (`proof_version >= 1`) roster row in
+    THIS field binds that anon8. Self-reported anon on Presence / other
+    events is never a binding. Unknown field, proof-v0 rows, and conflicting
+    matches leave the compact subject unchanged.
+    """
+    raw = lww_author_subject(author_subject, anon8)
+    if not raw:
+        return None
+    if raw.startswith("ak:"):
+        return raw
+    anon = raw[3:] if raw.startswith("a8:") else anon8
+    if not anon:
+        return raw
+    ak = _trusted_ak_for_anon(conn, field_id_hex, anon)
+    return ak or raw
+
+
+def _trusted_ak_for_anon(conn: sqlite3.Connection,
+                         field_id_hex: Optional[str],
+                         anon8: str) -> Optional[str]:
+    if not field_id_hex or not _table_exists(conn, "roster"):
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT author_pubkey_hex FROM roster "
+            "WHERE field_id_hex = ? AND anon8 = ? "
+            "AND proof_version >= 1 AND author_pubkey_hex IS NOT NULL",
+            (field_id_hex, anon8),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    pubs = []
+    for r in rows:
+        pk = r["author_pubkey_hex"]
+        if pk and pk not in pubs:
+            pubs.append(pk)
+    if len(pubs) != 1:
+        return None
+    try:
+        return envelope_author_subject(bytes.fromhex(pubs[0]))
+    except ValueError:
+        return None
 
 DEFAULT_DB = Path("data/gateway.sqlite")
 
@@ -46,6 +123,13 @@ _EVENTS_NEW_COLUMNS = {
     "field_id_hex": "TEXT",
     "origin": "TEXT",             # 'envelope' | 'gateway' (cloud); NULL on LAN
     "raw_envelope_hex": "TEXT",   # accepted envelope bytes (hex), audit
+    # W3 / F11: author HLC for current-state LWW (not receipt time).
+    "created_ms": "INTEGER",
+    "created_counter": "INTEGER",
+    # W3 / F11: LWW subject. Envelope = verified Ed25519 author (`ak:` + 64 hex).
+    # Compact/LoRa has no author key — subject is the compact anon8 (`a8:` + hex).
+    # Display anon8 is NEVER the envelope LWW subject (it can change).
+    "author_subject": "TEXT",
 }
 
 _EVENT_COLUMNS = [
@@ -150,6 +234,7 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
             if name not in have:
                 conn.execute(f"ALTER TABLE events ADD COLUMN {name} {sqltype}")
                 applied.append(f"events.{name}")
+        _backfill_lww_columns(conn)
 
     if _table_exists(conn, "packet_logs"):
         have = _table_columns(conn, "packet_logs")
@@ -179,6 +264,46 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
 
     conn.commit()
     return applied
+
+
+def _backfill_lww_columns(conn: sqlite3.Connection) -> None:
+    """Fill author_subject / author HLC on existing rows when recoverable.
+
+    Envelope-origin rows: parse verified author_key + created HLC from
+    raw_envelope_hex. Compact/LoRa and gateway-sync rows: compact subject
+    `a8:{anon8}` (no author key exists on that wire). HLC is left NULL when
+    it cannot be recovered — never invented from receipt time.
+    """
+    have = _table_columns(conn, "events")
+    if "author_subject" not in have:
+        return
+    rows = conn.execute(
+        "SELECT event_id, anon8, origin, raw_envelope_hex, created_ms, "
+        "created_counter, author_subject FROM events "
+        "WHERE author_subject IS NULL OR created_ms IS NULL"
+    ).fetchall()
+    for r in rows:
+        subj = r["author_subject"]
+        cms = r["created_ms"]
+        cctr = r["created_counter"]
+        raw = r["raw_envelope_hex"]
+        if raw and (subj is None or cms is None):
+            try:
+                env = ev.EventEnvelopeV2.decode(bytes.fromhex(raw))
+                if subj is None:
+                    subj = envelope_author_subject(env.author_key)
+                if cms is None:
+                    cms = env.created_at_hlc.ms
+                    cctr = env.created_at_hlc.counter
+            except (ValueError, ev.ProtoDecodeError, TypeError, AttributeError):
+                pass
+        if subj is None:
+            subj = compact_author_subject(r["anon8"])
+        conn.execute(
+            "UPDATE events SET author_subject = ?, created_ms = ?, "
+            "created_counter = ? WHERE event_id = ?",
+            (subj, cms, cctr, r["event_id"]),
+        )
 
 
 def now_iso() -> str:
@@ -371,15 +496,16 @@ def ingest_frame(conn: sqlite3.Connection, fields: dict[bytes, LoraField],
                 event_id, event_type, priority, first_seen_at, last_seen_at,
                 source_node_id, last_hop_node_id, expires_at_ms, replay_epoch,
                 payload_json, anon8, safety_state, lat_1e7, lng_1e7, acc_m,
-                field_id_hex
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                field_id_hex, created_ms, created_counter, author_subject
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event_id, type_label, prio_label, seen_at, seen_at,
                 f"node-{parsed.src_node}", last_hop, None, None,
                 payload_json, compact.anon8, compact.safety_state,
                 compact.lat_1e7, compact.lng_1e7, compact.acc_m,
-                field_id_hex,
+                field_id_hex, parsed.hlc_ms, parsed.hlc_counter,
+                compact_author_subject(compact.anon8),
             ),
         )
 

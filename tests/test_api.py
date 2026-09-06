@@ -249,14 +249,16 @@ class SosTests(_Base):
         r = self.client.get("/api/sos/active", headers=AUTH)
         self.assertEqual(r.status_code, 200)
         body = r.json()
-        self.assertEqual(body["total"], 2)
+        self.assertEqual(body["total"], 3)
         anons = [a["anon8"] for a in body["active"]]
         self.assertIn("aa" * 8, anons)   # trapped, unresolved
         self.assertIn("dd" * 8, anons)   # injured, unresolved
-        self.assertNotIn("bb" * 8, anons)  # resolved by later SAFE (LWW)
+        # bb has INJURED + later SAFE but neither row has author HLC —
+        # receipt order must not resolve the incident (W0 / F11).
+        self.assertIn("bb" * 8, anons)
         # ordering: trapped (4) before injured (3)
         self.assertEqual(body["active"][0]["safety_state"], 4)
-        self.assertEqual(body["active"][1]["safety_state"], 3)
+        self.assertTrue(all(a["safety_state"] in (3, 4) for a in body["active"]))
         self.assertIsInstance(body["now_ms"], int)
         self.assertGreaterEqual(body["active"][0]["elapsed_s"], 0)
 
@@ -376,6 +378,7 @@ _EVENT_KEYS = {
     "event_id", "event_type", "priority", "first_seen_ms", "last_seen_ms",
     "source_node", "last_hop", "anon8", "safety_state", "safety_label",
     "lat_1e7", "lng_1e7", "acc_m", "payload",
+    "created_ms", "created_counter", "author_subject",
 }
 
 
@@ -488,9 +491,12 @@ class ExportFilterMatrixTests(_Base):
         self.assertNotIn("secret", r.text.lower())
         for e in r.json()["events"]:
             self.assertEqual(set(e.keys()), _EVENT_KEYS)
-        # CSV column set is a fixed allowlist too
+        # CSV column set is a fixed C1 allowlist. Author HLC / LWW subject are
+        # JSON event-object additives (W3 F11) and do not ride the CSV export.
         self.assertEqual(set(apistore.CSV_COLUMNS),
-                         (_EVENT_KEYS - {"payload"}) | {"payload_json"})
+                         (_EVENT_KEYS - {"payload", "created_ms",
+                                         "created_counter", "author_subject"})
+                         | {"payload_json"})
 
     # — an unknown filter param (e.g. Stage-E field_id) is silently ignored,
     #   NOT treated as a filter and NOT an error (§9 forward-compat) —

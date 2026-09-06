@@ -720,14 +720,24 @@ def store_envelope(conn: sqlite3.Connection, field_id_hex: str, env, canonical:
         if rr is not None and rr["anon8"]:
             anon8 = rr["anon8"]
     exists = conn.execute(
-        "SELECT 1 FROM events WHERE event_id = ? AND field_id_hex = ?",
+        "SELECT created_ms, created_counter, author_subject FROM events "
+        "WHERE event_id = ? AND field_id_hex = ?",
         (event_id, field_id_hex)).fetchone()
     import json
     if exists:
+        sets = ["last_seen_at = ?", "last_hop_node_id = ?"]
+        params: list = [seen_iso, source_node]
+        if exists["created_ms"] is None:
+            sets.extend(["created_ms = ?", "created_counter = ?"])
+            params.extend([env.created_at_hlc.ms, env.created_at_hlc.counter])
+        if not exists["author_subject"]:
+            sets.append("author_subject = ?")
+            params.append(db.envelope_author_subject(env.author_key))
+        params.extend([event_id, field_id_hex])
         conn.execute(
-            "UPDATE events SET last_seen_at = ?, last_hop_node_id = ? "
+            f"UPDATE events SET {', '.join(sets)} "
             "WHERE event_id = ? AND field_id_hex = ?",
-            (seen_iso, source_node, event_id, field_id_hex))
+            params)
         _route(conn, event_id, seen_iso, source_node, "dedupe", "event-id-seen")
         conn.commit()
         return "duplicate", event_id
@@ -737,14 +747,17 @@ def store_envelope(conn: sqlite3.Connection, field_id_hex: str, env, canonical:
             event_id, event_type, priority, first_seen_at, last_seen_at,
             source_node_id, last_hop_node_id, expires_at_ms, replay_epoch,
             payload_json, anon8, safety_state, lat_1e7, lng_1e7, acc_m,
-            field_id_hex, origin, raw_envelope_hex
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'envelope', ?)
+            field_id_hex, origin, raw_envelope_hex, created_ms, created_counter,
+            author_subject
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'envelope', ?, ?, ?, ?)
         """,
         (event_id, canonical.event_type, canonical.priority, seen_iso, seen_iso,
          source_node, source_node, env.expires_at_hlc.ms or None, None,
          json.dumps(canonical.payload, sort_keys=True), anon8,
          canonical.safety_state, canonical.lat_1e7, canonical.lng_1e7,
-         canonical.acc_m, field_id_hex, raw_hex),
+         canonical.acc_m, field_id_hex, raw_hex,
+         env.created_at_hlc.ms, env.created_at_hlc.counter,
+         db.envelope_author_subject(env.author_key)),
     )
     _route(conn, event_id, seen_iso, source_node, "store", "canonical-event")
     conn.execute(
@@ -819,6 +832,15 @@ def validate_gateway_event(obj: object) -> Optional[str]:
     payload = obj.get("payload")
     if payload is not None and not isinstance(payload, dict):
         return "malformed-record"
+    if not _opt_int(obj.get("created_ms")) or not _opt_int(obj.get("created_counter")):
+        return "malformed-record"
+    if obj.get("created_ms") is not None and obj["created_ms"] < 0:
+        return "malformed-record"
+    if obj.get("created_counter") is not None and obj["created_counter"] < 0:
+        return "malformed-record"
+    subj = obj.get("author_subject")
+    if subj is not None and not isinstance(subj, str):
+        return "malformed-record"
     return None
 
 
@@ -839,17 +861,45 @@ def store_gateway_event(conn: sqlite3.Connection, field_id_hex: str,
     event_id = obj["event_id"]
     source_node = obj["source_node"]
     exists = conn.execute(
-        "SELECT last_seen_at FROM events WHERE event_id = ? AND field_id_hex = ?",
+        "SELECT last_seen_at, created_ms, created_counter, author_subject "
+        "FROM events WHERE event_id = ? AND field_id_hex = ?",
         (event_id, field_id_hex)).fetchone()
     if exists is not None:
         incoming_last = obj["last_seen_ms"]
         stored_last = apistore.iso_to_ms(exists["last_seen_at"])
+        sets: list[str] = []
+        params: list = []
         if incoming_last > stored_last:
+            sets.extend(["last_seen_at = ?", "last_hop_node_id = ?"])
+            params.extend([apistore.ms_to_iso(incoming_last), obj["last_hop"]])
+        # Verified metadata backfill: fill NULL HLC / subject from a later
+        # resubmission of the same id. Payload / first_seen stay canonical.
+        if exists["created_ms"] is None and obj.get("created_ms") is not None:
+            sets.extend(["created_ms = ?", "created_counter = ?"])
+            params.extend([obj["created_ms"], obj.get("created_counter") or 0])
+        incoming_subj = obj.get("author_subject") or db.compact_author_subject(
+            obj.get("anon8"))
+        stored_subj = exists["author_subject"]
+        if incoming_subj:
+            upgrade = (not stored_subj) or (
+                str(stored_subj).startswith("a8:")
+                and str(incoming_subj).startswith("ak:"))
+            if upgrade:
+                sets.append("author_subject = ?")
+                params.append(incoming_subj)
+                stored_subj = incoming_subj
+        trusted = db.trusted_author_subject(
+            conn, field_id_hex, stored_subj, obj.get("anon8"))
+        if trusted and stored_subj != trusted and (
+                stored_subj is None or str(stored_subj).startswith("a8:")):
+            sets.append("author_subject = ?")
+            params.append(trusted)
+        if sets:
+            params.extend([event_id, field_id_hex])
             conn.execute(
-                "UPDATE events SET last_seen_at = ?, last_hop_node_id = ? "
+                f"UPDATE events SET {', '.join(sets)} "
                 "WHERE event_id = ? AND field_id_hex = ?",
-                (apistore.ms_to_iso(incoming_last), obj["last_hop"],
-                 event_id, field_id_hex))
+                params)
         _route(conn, event_id, now_iso, source_node, "dedupe",
                "gateway-sync-sighting")
         conn.commit()
@@ -864,14 +914,21 @@ def store_gateway_event(conn: sqlite3.Connection, field_id_hex: str,
             event_id, event_type, priority, first_seen_at, last_seen_at,
             source_node_id, last_hop_node_id, expires_at_ms, replay_epoch,
             payload_json, anon8, safety_state, lat_1e7, lng_1e7, acc_m,
-            field_id_hex, origin, raw_envelope_hex
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'gateway', NULL)
+            field_id_hex, origin, raw_envelope_hex, created_ms, created_counter,
+            author_subject
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'gateway', NULL,
+                  ?, ?, ?)
         """,
         (event_id, obj["event_type"], obj["priority"], first_iso, last_iso,
          source_node, obj["last_hop"], None, None,
          json.dumps(payload, sort_keys=True), obj.get("anon8"),
          obj.get("safety_state"), obj.get("lat_1e7"), obj.get("lng_1e7"),
-         obj.get("acc_m"), field_id_hex),
+         obj.get("acc_m"), field_id_hex,
+         obj.get("created_ms"), obj.get("created_counter"),
+         db.trusted_author_subject(
+             conn, field_id_hex,
+             obj.get("author_subject") or db.compact_author_subject(obj.get("anon8")),
+             obj.get("anon8"))),
     )
     _route(conn, event_id, now_iso, source_node, "store", "gateway-sync")
     # A gateway-synced record was B4-verified on-site; the trust anchor is the

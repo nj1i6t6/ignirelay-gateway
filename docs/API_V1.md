@@ -365,6 +365,9 @@ Canonical event list — the "事件總表" tab and the incremental KPI/feed pol
   | `safety_label` | derived from `safety_state` | §7.4, or `null` |
   | `lat_1e7` / `lng_1e7` / `acc_m` | same columns | int or `null` |
   | `payload` | `JSON.parse(events.payload_json)` | decoded compact dict; shape depends on `event_type` (see below) |
+  | `created_ms` | `events.created_ms` | author HLC ms (W3 F11); `null` if unknown |
+  | `created_counter` | `events.created_counter` | author HLC counter; `null` if unknown |
+  | `author_subject` | `events.author_subject` | LWW subject: `ak:` + 64-hex verified author (envelope) or `a8:` + compact anon8 (LoRa). Compact `a8:` is rewritten to `ak:` only when exactly one possession-proof (`proof_version >= 1`) roster row in that field binds the anon8. Self-reported anon on Presence is not a binding. Display `anon8` is not itself the envelope author. |
 
 - **`payload` shapes** (decoded by `wire.decode_compact`):
   - SOS (`type=1`): `{anon8_hex, safety, src, lat_e7, lng_e7, acc_m, age_s}`
